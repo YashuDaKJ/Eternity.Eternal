@@ -20,8 +20,10 @@ try:
 except Exception:
     pass
 
+
 def log(msg: str):
     print(msg, flush=True)
+
 
 if os.path.exists('/etc/secrets'):
     sys.path.append('/etc/secrets')
@@ -30,30 +32,44 @@ try:
     import core_data as faction_data
 except ModuleNotFoundError as e:
     log(f"⚠️ Warning: Failed to import core_data: {e}")
+
     class FactionDataFallback:
         SYSTEM_PROMPT = ""
         FACTION_PROMPT = ""
+
     faction_data = FactionDataFallback()
 
 DEFAULT_HEADERS = {"User-Agent": "Eternity Discord bot"}
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 MAX_TRACKED_USERS = 300
 
+# Official model IDs: gemini-3.5-flash-lite is the lightweight Flash-Lite model
+# released alongside gemini-3.6-flash, with gemini-3.8-flash as the newer Flash option.
+GEMINI_MODELS = (
+    'gemini-3.5-flash-lite',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+)
+
 app = Flask('')
+
 
 @app.route('/')
 def home():
     return "Eternity status: Active", 200
 
+
 @app.route('/health')
 def health():
     return "OK", 200
+
 
 def run_web_server():
     port = int(os.environ.get("PORT", 10000))
     import logging
     logging.getLogger('werkzeug').setLevel(logging.ERROR)
     app.run(host='0.0.0.0', port=port, debug=False, use_reloader=False)
+
 
 Thread(target=run_web_server, daemon=True).start()
 
@@ -68,6 +84,7 @@ if not API_KEYS:
     raise ValueError("At least one GEMINI API key must be set!")
 if PROXY_URL:
     discord.http.Route.BASE = PROXY_URL.rstrip('/')
+
 
 class EternityBot(commands.Bot):
     def __init__(self):
@@ -136,7 +153,7 @@ class EternityBot(commands.Bot):
             contents = [user_message, attachment_data]
         for key in random.sample(API_KEYS, len(API_KEYS)):
             genai.configure(api_key=key)
-            for model_name in ('gemini-2.5-flash', 'gemini-2.5-pro'):
+            for model_name in GEMINI_MODELS:
                 try:
                     model = genai.GenerativeModel(model_name=model_name, system_instruction=instructions)
                     response = await asyncio.to_thread(model.generate_content, contents)
@@ -214,11 +231,14 @@ class EternityBot(commands.Bot):
         except Exception as e:
             log(f"on_message error: {e!r}")
 
+
 async def start_gateway():
     bot = EternityBot()
+
     @bot.command(name='ping')
     async def ping(ctx):
         await ctx.send(f"Pong! {round(bot.latency * 1000)}ms")
+
     @bot.command(name='sync')
     async def sync(ctx, spec: Optional[Literal["clear", "global"]] = None):
         if ctx.author.id != OWNER_ID or ctx.guild is None:
@@ -232,8 +252,10 @@ async def start_gateway():
                 bot.tree.copy_global_to(guild=ctx.guild)
             synced = await bot.tree.sync(guild=ctx.guild)
         await ctx.send(f"Synced {len(synced)} commands.")
+
     async with bot:
         await bot.start(DISCORD_TOKEN)
+
 
 if __name__ == "__main__":
     asyncio.run(start_gateway())
