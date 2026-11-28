@@ -46,7 +46,7 @@ MAX_TRACKED_USERS = 300
 # Official model IDs: gemini-3.5-flash-lite is the lightweight Flash-Lite model
 # released alongside gemini-3.6-flash, with gemini-3.8-flash as the newer Flash option.
 GEMINI_MODELS = (
-    'gemini-3.5-flash-lite',
+    'gemini-3.5-flash',
     'gemini-3.8-flash',
     'gemini-3.6-flash',
 )
