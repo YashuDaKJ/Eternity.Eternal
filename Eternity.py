@@ -6,7 +6,7 @@ import asyncio
 import random
 import certifi
 import aiohttp
-from threading import Thread
+from threading import Thread, Lock
 from typing import Literal, Optional
 from flask import Flask
 
@@ -30,8 +30,8 @@ def log(msg: str):
 
 
 # Secret Files path must be added BEFORE importing core_data
-if os.path.exists('/etc/secrets'):
-    sys.path.append('/etc/secrets')
+if os.path.exists('/etc/secrets') and '/etc/secrets' not in sys.path:
+    sys.path.insert(0, '/etc/secrets')
 
 try:
     import core_data as faction_data
@@ -44,7 +44,7 @@ except ModuleNotFoundError as e:
 
     faction_data = FactionDataFallback()
 
-# Browser-like UA (same as the working bot) so Cloudflare/CDN never blocks downloads
+# Browser-like UA so Cloudflare/CDN never blocks downloads
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -52,8 +52,6 @@ DEFAULT_HEADERS = {
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 MAX_TRACKED_USERS = 300
 
-# Known-working models FIRST (same ones your working bot uses),
-# the others are only extra fallbacks.
 GEMINI_MODELS = (
     'models/gemini-3.6-flash',
     'models/gemini-3.5-flash-lite',
@@ -62,6 +60,7 @@ GEMINI_MODELS = (
 )
 
 NAME_PATTERN = re.compile(r"\beternity\b", re.IGNORECASE)
+_GENAI_LOCK = Lock()
 
 # ==========================================
 # 1. RENDER PORT BINDING VIA FLASK
@@ -114,6 +113,17 @@ else:
     log("⚠️ No DISCORD_PROXY_URL set — REST calls go directly to Discord.")
 
 
+def _call_gemini_sync(api_key: str, model_name: str, system_instruction: str, contents) -> str:
+    with _GENAI_LOCK:
+        genai.configure(api_key=api_key)
+        model = genai.GenerativeModel(
+            model_name=model_name,
+            system_instruction=system_instruction
+        )
+        response = model.generate_content(contents)
+    return (response.text or "").strip()
+
+
 # ==========================================
 # 3. BOT CLASS
 # ==========================================
@@ -125,7 +135,7 @@ class EternityBot(commands.Bot):
         super().__init__(command_prefix='?', intents=intents, help_command=None)
 
         self.SPECIAL_CHANNEL_ID = 1500095634588569600
-        self.ADMIN_IDS = [1477528681709830297]
+        self.ADMIN_IDS = list({1477528681709830297, OWNER_ID})
         self.MODERATOR_ROLE_ID = 1485660896746541259
         self.SYSTEM_PROMPT = getattr(faction_data, 'SYSTEM_PROMPT', '')
         self.session = None
@@ -198,15 +208,11 @@ class EternityBot(commands.Bot):
         random.shuffle(keys_to_try)
 
         for key in keys_to_try:
-            genai.configure(api_key=key)
             for model_name in GEMINI_MODELS:
                 try:
-                    model = genai.GenerativeModel(
-                        model_name=model_name,
-                        system_instruction=instructions
+                    answer = await asyncio.to_thread(
+                        _call_gemini_sync, key, model_name, instructions, contents
                     )
-                    response = await asyncio.to_thread(model.generate_content, contents)
-                    answer = (response.text or "").strip()
                     if not answer:
                         raise ValueError("Empty response from Gemini")
 
@@ -219,10 +225,8 @@ class EternityBot(commands.Bot):
                     log(f"❌ Gemini error ({model_name}): {err[:300]}")
                     if "429" in err or "quota" in err.lower() or "resource_exhausted" in err.lower():
                         await asyncio.sleep(2)
-                    # FIX: always try the next model instead of breaking out
                     continue
 
-        # All attempts failed: drop the unanswered user turn so history stays valid
         if track and self.conversation_history.get(user_id):
             self.conversation_history[user_id].pop()
         return "💠 The AI service is temporarily unavailable. Please try again shortly."
@@ -258,26 +262,25 @@ class EternityBot(commands.Bot):
         if message.author.bot or message.mention_everyone:
             return
 
-        # DEBUG: proves the bot actually receives messages (remove later if too noisy)
+        # TEMP DEBUG LOG
         log(f"📩 msg from {message.author} in {message.channel.id}: {message.content[:80]!r}")
 
-        # DMs
-        if message.guild is None and message.author.id != OWNER_ID:
+        is_dm = message.guild is None
+
+        # DMs: allow OWNER_ID, block everyone else
+        if is_dm and message.author.id != OWNER_ID:
             try:
                 await message.reply("🔒 Direct messages are disabled for AI processing.")
             except discord.HTTPException:
                 pass
             return
 
-        # FIX: only treat as a command if it is a REAL command; otherwise fall through to AI
+        # Commands (only if valid command)
         if message.content.startswith(self.command_prefix):
             ctx = await self.get_context(message)
             if ctx.valid:
                 await self.invoke(ctx)
                 return
-
-        if message.guild is None:
-            return
 
         content_lower = message.content.lower().strip()
         if content_lower == "protect the faction":
@@ -299,11 +302,18 @@ class EternityBot(commands.Bot):
                 is_pinged_or_replied = True
 
         name_called = bool(NAME_PATTERN.search(message.content))
-        should_reply = (message.channel.id == self.SPECIAL_CHANNEL_ID) or is_pinged_or_replied or name_called
+        should_reply = (
+            is_dm
+            or (message.channel.id == self.SPECIAL_CHANNEL_ID)
+            or is_pinged_or_replied
+            or name_called
+        )
+        # TEMP DEBUG LOG
+        log(f"🔍 DM={is_dm} | ping={is_pinged_or_replied} | name={name_called} | reply={should_reply}")
         if not should_reply:
             return
 
-        # Cooldown (now tells the user instead of failing silently)
+        # Cooldown
         now = time.time()
         last = self.chat_cooldowns.get(message.author.id)
         if last is not None and now - last < 5:
@@ -347,10 +357,16 @@ class EternityBot(commands.Bot):
                     except Exception as e:
                         log(f"Attachment download failed: {e}")
 
+                # TEMP DEBUG LOG
+                log("🤖 Calling Gemini...")
                 answer = await self.get_gemini_response(clean, message.author.id, attachment)
+                # TEMP DEBUG LOG
+                log(f"💬 Gemini answered ({len(answer)} chars). Sending reply...")
 
                 for i in range(0, len(answer), 1900):
                     await message.reply(answer[i:i + 1900], mention_author=False)
+                # TEMP DEBUG LOG
+                log("✅ Reply sent!")
 
         except discord.errors.HTTPException as http_err:
             log(f"⚠️ Discord HTTP error while replying ({http_err.status}): {http_err}")
