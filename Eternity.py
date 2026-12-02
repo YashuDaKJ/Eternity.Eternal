@@ -62,6 +62,7 @@ GEMINI_MODELS = (
 NAME_PATTERN = re.compile(r"\beternity\b", re.IGNORECASE)
 _GENAI_LOCK = Lock()
 
+
 # ==========================================
 # 1. RENDER PORT BINDING VIA FLASK
 # ==========================================
@@ -144,6 +145,9 @@ class EternityBot(commands.Bot):
         self.profiles = None
         self.conversation_history = {}
         self.chat_cooldowns = {}
+        # Shared with cogs (the silent scanner in cogs/moderation.py uses these)
+        self.API_KEYS = API_KEYS
+        self.GENAI_LOCK = _GENAI_LOCK
 
     async def setup_hook(self):
         self.session = aiohttp.ClientSession(headers=DEFAULT_HEADERS)
@@ -180,7 +184,7 @@ class EternityBot(commands.Bot):
             self.db_client.close()
         await super().close()
 
-    # ---------- Gemini ----------
+    # ---------- Gemini (chat) ----------
     def _remember(self, user_id, role: str, text: str):
         if user_id not in self.conversation_history:
             if len(self.conversation_history) >= MAX_TRACKED_USERS:
@@ -231,6 +235,14 @@ class EternityBot(commands.Bot):
             self.conversation_history[user_id].pop()
         return "💠 The AI service is temporarily unavailable. Please try again shortly."
 
+    # ---------- Silent scanner (engine lives in cogs/moderation.py) ----------
+    async def _scan_gate(self, message: discord.Message) -> bool:
+        """Runs the scanner through the CommunityAdmin cog. True = message was deleted."""
+        cog = self.get_cog("CommunityAdmin")
+        if cog is None:
+            return False
+        return await cog.scan_and_enforce(message)
+
     # ---------- Error handling ----------
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError):
         if isinstance(error, commands.CommandNotFound):
@@ -259,7 +271,19 @@ class EternityBot(commands.Bot):
 
     # ---------- Message handling ----------
     async def on_message(self, message: discord.Message):
-        if message.author.bot or message.mention_everyone:
+        if message.author.bot:
+            return
+
+        # Silent scanner runs FIRST (before the @everyone early-return, so scam pings are still checked).
+        # Anything that goes wrong inside is swallowed so chat never breaks.
+        if message.guild is not None:
+            try:
+                if await self._scan_gate(message):
+                    return  # message was deleted — don't reply to it or run commands from it
+            except Exception as e:
+                log(f"🛡️ Scanner gate error (ignored): {e!r}")
+
+        if message.mention_everyone:
             return
 
         # TEMP DEBUG LOG
