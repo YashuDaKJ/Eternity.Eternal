@@ -73,7 +73,7 @@ Output ONLY one JSON object, no markdown, no extra text:
 # ---- Silent scanner config ----
 # GEMMA_MODERATION_MODEL may be one model or a comma-separated list (tried in order).
 # These defaults are appended as fallbacks. Verify names with genai.list_models().
-DEFAULT_GEMMA_MODELS = ('models/gemma-3-27b-it', 'models/gemma-3-12b-it')
+DEFAULT_GEMMA_MODELS = ('models/gemma-4-26b-a4b-it', 'models/gemma-4-31b-it')
 
 
 def _build_gemma_models() -> tuple:
@@ -395,18 +395,28 @@ class Moderation(commands.Cog):
         return {"prompt": "\n".join(lines), "image": image, "has_links": bool(urls)}
 
     async def _call_gemma(self, prompt: str, image=None):
-        """Try each key/model; returns raw text or None. Image attempt first, then text-only."""
+        """Try each key/model; returns raw text or None. Image attempt first, then text-only.
+        A model that returns 404 (wrong/retired name) is skipped for the rest of this call."""
         keys = self.bot.API_KEYS.copy()
         random.shuffle(keys)
+        dead_models = set()
         for attempt_image in ([image, None] if image else [None]):
             for key in keys:
                 for model_name in GEMMA_MODELS:
+                    if model_name in dead_models:
+                        continue
                     try:
-                        raw = await asyncio.to_thread(_call_gemma_sync, self.bot.GENAI_LOCK, key, model_name, prompt, attempt_image)
+                        raw = await asyncio.to_thread(
+                            _call_gemma_sync, self.bot.GENAI_LOCK, key, model_name, prompt, attempt_image)
                         if raw:
                             return raw
                     except Exception as e:
-                        log(f"🛡️ Scanner error ({model_name}): {str(e)[:200]}")
+                        err = str(e)
+                        log(f"🛡️ Scanner error ({model_name}): {err[:200]}")
+                        if "404" in err or "not found" in err.lower():
+                            dead_models.add(model_name)
+            if len(dead_models) >= len(GEMMA_MODELS):
+                break
         return None
 
     async def scan_message(self, message: discord.Message) -> dict:
