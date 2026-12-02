@@ -473,5 +473,5 @@ async def start_gateway():
             await asyncio.sleep(15)
 
 
-if __name__ == "__main":
-    asyncio.run(start_gateway())
+if __name__ == "__main__":
+    asyncio.run(start_gateway()) 
