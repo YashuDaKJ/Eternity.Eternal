@@ -74,12 +74,17 @@ Output ONLY one JSON object, no markdown, no extra text:
 # GEMMA_MODERATION_MODEL may be one model or a comma-separated list (tried in order).
 # These defaults are appended as fallbacks. Verify names with genai.list_models().
 DEFAULT_GEMMA_MODELS = ('models/gemma-4-26b-a4b-it', 'models/gemma-4-31b-it')
+# Last-resort backup if every Gemma model fails (e.g. Gemma not available to your key/region).
+# Override with MODERATION_FALLBACK_MODEL; set it to "none" to disable.
+DEFAULT_FALLBACK_MODEL = 'models/gemini-3.5-flash-lite'
 
 
 def _build_gemma_models() -> tuple:
     configured = [m.strip() for m in os.getenv('GEMMA_MODERATION_MODEL', '').split(',') if m.strip()]
     seen, ordered = set(), []
-    for name in configured + list(DEFAULT_GEMMA_MODELS):
+    fallback = os.getenv('MODERATION_FALLBACK_MODEL', DEFAULT_FALLBACK_MODEL).strip()
+    extra = [] if fallback.lower() in ('', 'none', 'off') else [fallback]
+    for name in configured + list(DEFAULT_GEMMA_MODELS) + extra:
         if not name.startswith('models/'):
             name = f'models/{name}'
         if name not in seen:
@@ -95,7 +100,10 @@ def _env_flag(name: str, default: bool) -> bool:
 GEMMA_MODELS = _build_gemma_models()
 SCAN_FETCH_PREVIEWS = _env_flag('MODERATION_FETCH_LINK_PREVIEW', True)
 SCAN_IMAGES = _env_flag('MODERATION_SCAN_IMAGES', True)
-SCAN_TIMEOUT = 25                      # seconds for the whole model call chain
+SCAN_TIMEOUT = 12                      # seconds for the whole model call chain (keeps chat snappy)
+SCAN_CALL_TIMEOUT = 8                  # seconds for a single API request
+SCAN_FAIL_LIMIT = 3                    # consecutive failures before the scanner pauses itself
+SCAN_PAUSE_SECONDS = 120               # pause length (messages are allowed meanwhile)
 MAX_SCAN_URLS = 3
 MAX_SCAN_TEXT = 1500
 MAX_SCAN_IMAGE_BYTES = 4 * 1024 * 1024
@@ -171,16 +179,17 @@ async def _is_public_host(host: str) -> bool:
 
 
 
-def _call_gemma_sync(lock, api_key: str, model_name: str, prompt: str, image=None) -> str:
+def _call_gemma_sync(lock, configure, api_key: str, model_name: str, prompt: str, image=None) -> str:
     """Silent scanner call. Gemma models don't accept system_instruction, so the
     moderation prompt is sent inline as the user content. Never touches chat history."""
     contents = [prompt, image] if image else [prompt]
     with lock:
-        genai.configure(api_key=api_key)
+        configure(api_key)
         model = genai.GenerativeModel(model_name=model_name)
         response = model.generate_content(
             contents,
-            generation_config={"temperature": 0.0, "max_output_tokens": 200},
+            generation_config={"temperature": 0.0, "max_output_tokens": 512},
+            request_options={"timeout": SCAN_CALL_TIMEOUT},
         )
     try:
         return (response.text or "").strip()
@@ -265,6 +274,8 @@ class Moderation(commands.Cog):
         self.log_channels: dict[int, int] = {}
         self.afk: dict[tuple[int, int], dict] = {}
         self.scan_semaphore = asyncio.Semaphore(3)
+        self._scan_failures = 0
+        self._scan_paused_until = 0.0
 
     async def cog_load(self):
         log(f"🛡️ Silent scanner models: {', '.join(GEMMA_MODELS)}")
@@ -407,13 +418,17 @@ class Moderation(commands.Cog):
                         continue
                     try:
                         raw = await asyncio.to_thread(
-                            _call_gemma_sync, self.bot.GENAI_LOCK, key, model_name, prompt, attempt_image)
+                            _call_gemma_sync, self.bot.GENAI_LOCK, self.bot.configure_genai, key, model_name, prompt, attempt_image)
                         if raw:
                             return raw
                     except Exception as e:
                         err = str(e)
                         log(f"🛡️ Scanner error ({model_name}): {err[:200]}")
-                        if "404" in err or "not found" in err.lower():
+                        low = err.lower()
+                        # A 404 means a wrong/retired model name: skip it for the rest of this call.
+                        # "location is not supported" depends on the outgoing IP and can be transient,
+                        # so it is retried instead of being treated as permanent.
+                        if "404" in low or "not found" in low:
                             dead_models.add(model_name)
             if len(dead_models) >= len(GEMMA_MODELS):
                 break
@@ -423,6 +438,8 @@ class Moderation(commands.Cog):
         """Classify a message. NEVER raises; on any problem returns ALLOW (fail-open).
         Result keys: action, reason, scanned (model answered validly), has_links."""
         result = {"action": "ALLOW", "reason": "", "scanned": False, "has_links": False}
+        if time.monotonic() < self._scan_paused_until:
+            return result  # scanner is cooling down after repeated failures; don't slow chat
         try:
             payload = await self._build_scan_payload(message)
             if payload is None:
@@ -433,16 +450,27 @@ class Moderation(commands.Cog):
                     self._call_gemma(payload["prompt"], payload["image"]), timeout=SCAN_TIMEOUT)
             if raw is None:
                 log("🛡️ Scanner: no model answered — allowing message.")
+                self._note_scan_failure()
                 return result
+            self._scan_failures = 0
             parsed = parse_moderation_response(raw)
             if not parsed["ok"]:
                 log("🛡️ Scanner: malformed model output — allowing message.")
             result.update(action=parsed["action"], reason=parsed["reason"], scanned=parsed["ok"])
         except asyncio.TimeoutError:
             log("🛡️ Scanner timed out — allowing message.")
+            self._note_scan_failure()
         except Exception as e:
             log(f"🛡️ Scanner failure (allowed): {e!r}")
         return result
+
+    def _note_scan_failure(self):
+        self._scan_failures += 1
+        if self._scan_failures >= SCAN_FAIL_LIMIT:
+            self._scan_failures = 0
+            self._scan_paused_until = time.monotonic() + SCAN_PAUSE_SECONDS
+            log(f"🛡️ Scanner failed {SCAN_FAIL_LIMIT}x in a row — pausing it for {SCAN_PAUSE_SECONDS}s "
+                "(messages are allowed meanwhile).")
 
     # ---------- helpers ----------
     def _is_authorized(self, interaction: discord.Interaction) -> bool:
