@@ -1,3 +1,6 @@
+import os
+import re
+import time
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -6,7 +9,29 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-FEATURES = ("anti_raid", "audit_logs", "role_reactions", "tickets")
+FEATURES = ("anti_raid", "audit_logs", "role_reactions", "tickets", "content_scanner")
+
+# ---- Scanner notice settings ----
+NOTICE_TARGETS = ("same_channel", "log_channel")
+_env_target = os.getenv("MODERATION_NOTICE_DEFAULT", "same_channel").strip().lower()
+DEFAULT_NOTICE_TARGET = _env_target if _env_target in NOTICE_TARGETS else "same_channel"
+NOTICE_DELETE_AFTER = 30          # seconds; only applies to same-channel notices
+DEFAULT_REASON = "It appeared to break this community's PG-13+ guidelines."
+SETTINGS_TTL = 30                 # seconds of per-guild settings caching
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
+# ---- Audit-log display mapping (storage keeps raw IDs; display shows mentions/names) ----
+USER_KEYS = {"member_id", "author_id", "target_id", "user_id", "closed_by", "actor_id"}
+CHANNEL_KEYS = {"channel_id"}
+ROLE_KEYS = {"role_id"}
+ROLE_LIST_KEYS = {"added_role_ids", "removed_role_ids"}
+CODE_KEYS = {"message_id", "source_event_id"}
+
+NO_PING = discord.AllowedMentions.none()
+
+
+def _print(msg: str):
+    print(msg, flush=True)
 
 
 class CommunityAdmin(commands.Cog):
@@ -15,7 +40,12 @@ class CommunityAdmin(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.recent_joins = defaultdict(deque)
+        self._settings_cache = {}                       # guild_id -> (timestamp, doc)
+        self._scan_deleted_ids = deque(maxlen=200)      # avoid double-logging scanner deletions
 
+    # ------------------------------------------------------------------
+    # Permissions
+    # ------------------------------------------------------------------
     def _is_admin(self, interaction: discord.Interaction) -> bool:
         return bool(interaction.guild and (
             interaction.user.id in getattr(self.bot, "ADMIN_IDS", [])
@@ -36,13 +66,149 @@ class CommunityAdmin(commands.Cog):
             or interaction.user.guild_permissions.administrator
         )
 
+    # ------------------------------------------------------------------
+    # Settings (cached briefly so the scanner doesn't hit Mongo per message)
+    # ------------------------------------------------------------------
+    async def _settings(self, guild_id: int) -> dict:
+        now = time.monotonic()
+        cached = self._settings_cache.get(guild_id)
+        if cached and now - cached[0] < SETTINGS_TTL:
+            return cached[1]
+        doc = {}
+        if self.bot.db is not None:
+            try:
+                doc = await self.bot.db["guild_settings"].find_one({"_id": str(guild_id)}) or {}
+            except Exception as exc:
+                _print(f"⚠️ guild_settings read failed: {exc!r}")
+                doc = {}
+        self._settings_cache[guild_id] = (now, doc)
+        return doc
+
+    def _invalidate_settings(self, guild_id: int):
+        self._settings_cache.pop(guild_id, None)
+
     async def _enabled(self, guild_id: int, feature: str) -> bool:
         if self.bot.db is None:
             return False
-        doc = await self.bot.db["guild_settings"].find_one({"_id": str(guild_id)})
-        return bool((doc or {}).get("features", {}).get(feature, False))
+        doc = await self._settings(guild_id)
+        return bool(doc.get("features", {}).get(feature, False))
 
-    async def _log(self, guild: discord.Guild, event: str, details: dict, actor_id=None, snapshot=None):
+    # ------------------------------------------------------------------
+    # Human-readable reference helpers (mentions + names, safe fallbacks)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _pretty(text: str) -> str:
+        return str(text).replace("_", " ").title()
+
+    @staticmethod
+    def _label(key: str) -> str:
+        for suffix in ("_ids", "_id"):
+            if key.endswith(suffix):
+                key = key[: -len(suffix)]
+                break
+        return key.replace("_", " ").title()
+
+    @staticmethod
+    def _ts(dt) -> str:
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return f"<t:{int(dt.timestamp())}:f>"
+
+    def _user_ref(self, guild, user_id, name_hint=None) -> str:
+        if not user_id:
+            return "Unknown"
+        try:
+            uid = int(user_id)
+        except (TypeError, ValueError):
+            return str(user_id)
+        person = (guild.get_member(uid) if guild else None) or self.bot.get_user(uid)
+        name = person.display_name if person else name_hint
+        if name:
+            return f"<@{uid}> ({discord.utils.escape_markdown(str(name))})"
+        return f"<@{uid}> (ID `{uid}`)"
+
+    def _channel_ref(self, guild, channel_id, name_hint=None) -> str:
+        try:
+            cid = int(channel_id)
+        except (TypeError, ValueError):
+            return str(channel_id)
+        channel = guild.get_channel(cid) or guild.get_thread(cid)
+        if channel:
+            return channel.mention
+        if name_hint:
+            return f"`#{name_hint}` (deleted)"
+        return f"a deleted channel (ID `{cid}`)"
+
+    def _role_ref(self, guild, role_id, name_hint=None) -> str:
+        try:
+            rid = int(role_id)
+        except (TypeError, ValueError):
+            return str(role_id)
+        role = guild.get_role(rid)
+        if role:
+            return role.mention
+        if name_hint:
+            return f"`@{name_hint}` (deleted)"
+        return f"a deleted role (ID `{rid}`)"
+
+    def _entity_ref(self, guild, entity_id, name_hint=None) -> str:
+        """For IDs that may be a role or a channel (e.g. restored objects)."""
+        try:
+            eid = int(entity_id)
+        except (TypeError, ValueError):
+            return str(entity_id)
+        role = guild.get_role(eid)
+        if role:
+            return role.mention
+        channel = guild.get_channel(eid)
+        if channel:
+            return channel.mention
+        return f"`{name_hint}`" if name_hint else f"`{eid}`"
+
+    def _format_value(self, guild, key, value, details) -> str:
+        if value is None or value == "":
+            return "None"
+        if key in USER_KEYS:
+            hint = details.get(f"{key[:-3]}_name") if key.endswith("_id") else None
+            return self._user_ref(guild, value, hint)
+        if key in CHANNEL_KEYS:
+            return self._channel_ref(guild, value, details.get("name"))
+        if key in ROLE_KEYS:
+            return self._role_ref(guild, value, details.get("name"))
+        if key in ROLE_LIST_KEYS:
+            return " ".join(self._role_ref(guild, r) for r in value) if value else "None"
+        if key == "restored_id":
+            return self._entity_ref(guild, value, details.get("restored_name"))
+        if key in CODE_KEYS:
+            return f"`{value}`"
+        if key == "account_created":
+            try:
+                return self._ts(datetime.fromisoformat(str(value)))
+            except ValueError:
+                return str(value)[:100]
+        if isinstance(value, bool):
+            return "Yes" if value else "No"
+        if isinstance(value, (list, tuple, set)):
+            return ", ".join(str(v) for v in value)[:700] or "None"
+        return discord.utils.escape_markdown(str(value))[:700]
+
+    def _detail_pairs(self, guild, details: dict):
+        hidden = set()
+        for key in details:
+            if key in USER_KEYS and key.endswith("_id"):
+                hidden.add(f"{key[:-3]}_name")
+        if "channel_id" in details or "role_id" in details:
+            hidden.add("name")
+        if "restored_id" in details:
+            hidden.add("restored_name")
+        return [(self._label(k), self._format_value(guild, k, v, details))
+                for k, v in details.items() if k not in hidden]
+
+    # ------------------------------------------------------------------
+    # Audit logging
+    # ------------------------------------------------------------------
+    async def _log(self, guild: discord.Guild, event: str, details: dict, actor_id=None,
+                   snapshot=None, post: bool = True):
         if self.bot.db is None:
             return None
         record = {
@@ -56,16 +222,20 @@ class CommunityAdmin(commands.Cog):
         if snapshot is not None:
             record["snapshot"] = snapshot
         await self.bot.db["audit_events"].insert_one(record)
-        settings = await self.bot.db["guild_settings"].find_one({"_id": str(guild.id)})
-        channel = guild.get_channel((settings or {}).get("log_channel", 0))
+        if not post:
+            return record["event_id"]
+        settings = await self._settings(guild.id)
+        channel = guild.get_channel(settings.get("log_channel", 0))
         if channel and await self._enabled(guild.id, "audit_logs"):
             try:
-                summary = discord.Embed(title=f"Audit: {event}", color=discord.Color.blurple(),
+                summary = discord.Embed(title=f"Audit: {self._pretty(event)}", color=discord.Color.blurple(),
                                         timestamp=record["timestamp"])
-                summary.description = "\n".join(f"**{k}:** {str(v)[:700]}" for k, v in details.items())[:4000]
+                summary.description = "\n".join(
+                    f"**{label}:** {value}" for label, value in self._detail_pairs(guild, details))[:4000]
                 if actor_id:
-                    summary.add_field(name="Actor", value=f"<@{actor_id}> (`{actor_id}`)", inline=False)
-                await channel.send(embed=summary)
+                    summary.add_field(name="Actor", value=self._user_ref(guild, actor_id), inline=False)
+                summary.set_footer(text=f"Event ID: {record['event_id']}")
+                await channel.send(embed=summary, allowed_mentions=NO_PING)
             except discord.HTTPException:
                 pass
         return record["event_id"]
@@ -81,6 +251,124 @@ class CommunityAdmin(commands.Cog):
             pass
         return None
 
+    # ------------------------------------------------------------------
+    # Silent content scanner enforcement
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _clean_reason(reason) -> str:
+        text = _URL_RE.sub("[link removed]", str(reason or ""))
+        text = discord.utils.escape_mentions(text)
+        text = " ".join(text.split())[:200]
+        return text or DEFAULT_REASON
+
+    async def _send_safe(self, destination, text: str, **kwargs) -> bool:
+        try:
+            await destination.send(text, **kwargs)
+            return True
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+            return False
+
+    async def scan_and_enforce(self, message: discord.Message) -> bool:
+        """Called from the main bot's on_message (and on edits). Returns True if the message was deleted.
+        Never raises: every failure path degrades to 'leave the message alone'."""
+        try:
+            guild = message.guild
+            if guild is None or message.author.bot or self.bot.db is None:
+                return False
+            if not await self._enabled(guild.id, "content_scanner"):
+                return False
+
+            scanner = self.bot.get_cog("Moderation")
+            if scanner is None:
+                return False
+            result = await scanner.scan_message(message)
+
+            if result.get("action") == "DELETE":
+                return await self._enforce_deletion(message, result.get("reason"))
+
+            # Clean link(s): silent ✅ reaction only — no message.
+            if result.get("scanned") and result.get("has_links"):
+                try:
+                    await message.add_reaction("✅")
+                except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                    pass
+        except Exception as exc:
+            _print(f"🛡️ scan_and_enforce error (ignored): {exc!r}")
+        return False
+
+    async def _enforce_deletion(self, message: discord.Message, reason) -> bool:
+        guild, author, channel = message.guild, message.author, message.channel
+        reason = self._clean_reason(reason)
+        settings = await self._settings(guild.id)
+        target = settings.get("notice_target", DEFAULT_NOTICE_TARGET)
+        log_channel = guild.get_channel(settings.get("log_channel", 0))
+        if not isinstance(log_channel, discord.abc.Messageable):
+            log_channel = None
+
+        self._scan_deleted_ids.append(message.id)
+        deleted = False
+        try:
+            await message.delete()
+            deleted = True
+        except discord.NotFound:
+            deleted = True            # already gone — treat as handled
+        except discord.Forbidden:
+            _print(f"🛡️ Cannot delete flagged message in #{getattr(channel, 'name', '?')}: missing Manage Messages.")
+        except discord.HTTPException as exc:
+            _print(f"🛡️ Delete failed: {exc!r}")
+
+        if not deleted:
+            if log_channel:
+                await self._send_safe(
+                    log_channel,
+                    f"⚠️ Flagged a message from {author.mention} in {channel.mention} "
+                    f"({reason}) but couldn't delete it. Check my **Manage Messages** permission.",
+                    allowed_mentions=NO_PING)
+            return False
+
+        # ❌ notice — same channel (default) or log channel; falls back to the other if one is unavailable.
+        to_log = target == "log_channel" and log_channel is not None
+        notice_sent = False
+        if to_log:
+            notice_sent = await self._send_safe(
+                log_channel,
+                f"❌ A message from {author.mention} in {channel.mention} was flagged and deleted.\n"
+                f"**Why:** {reason}",
+                allowed_mentions=NO_PING)
+        if not notice_sent:
+            notice_sent = await self._send_safe(
+                channel,
+                f"❌ {author.mention}, your message was flagged and deleted.\n**Why:** {reason}",
+                allowed_mentions=discord.AllowedMentions(users=[author]),
+                delete_after=NOTICE_DELETE_AFTER)
+            to_log = False
+        if not notice_sent and log_channel and not to_log:
+            to_log = await self._send_safe(
+                log_channel,
+                f"❌ A message from {author.mention} in {channel.mention} was flagged and deleted.\n"
+                f"**Why:** {reason}",
+                allowed_mentions=NO_PING)
+
+        try:
+            await self._log(guild, "content_scan_deleted", {
+                "author_id": author.id, "author_name": str(author),
+                "channel_id": channel.id, "name": getattr(channel, "name", None),
+                "message_id": message.id, "reason": reason,
+            }, actor_id=self.bot.user.id if self.bot.user else None, post=not to_log)
+        except Exception as exc:
+            _print(f"🛡️ Audit record failed: {exc!r}")
+        return True
+
+    @commands.Cog.listener()
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        """Catch 'post clean, edit to scam' tricks. Embed-only updates are ignored (content unchanged)."""
+        if after.guild is None or after.author.bot or before.content == after.content:
+            return
+        await self.scan_and_enforce(after)
+
+    # ------------------------------------------------------------------
+    # Snapshots / restore
+    # ------------------------------------------------------------------
     @staticmethod
     def _permission_overwrites(channel):
         result = []
@@ -137,6 +425,9 @@ class CommunityAdmin(commands.Cog):
             raise ValueError("This deleted channel type is not supported for automatic restoration.")
         return channel
 
+    # ------------------------------------------------------------------
+    # Feature toggles & settings commands
+    # ------------------------------------------------------------------
     async def _feature_guard(self, interaction, feature):
         if not await self._enabled(interaction.guild_id, feature):
             await interaction.response.send_message(
@@ -156,6 +447,7 @@ class CommunityAdmin(commands.Cog):
         await self.bot.db["guild_settings"].update_one(
             {"_id": str(interaction.guild_id)},
             {"$set": {f"features.{feature.value}": enabled}}, upsert=True)
+        self._invalidate_settings(interaction.guild_id)
         await interaction.response.send_message(
             f"✅ **{feature.name}** is now {'on' if enabled else 'off'}.", ephemeral=True)
 
@@ -164,8 +456,38 @@ class CommunityAdmin(commands.Cog):
     async def feature_status(self, interaction: discord.Interaction):
         states = [f"**{name.replace('_', ' ').title()}:** {'on' if await self._enabled(interaction.guild_id, name) else 'off'}"
                   for name in FEATURES]
+        settings = await self._settings(interaction.guild_id)
+        log_channel = interaction.guild.get_channel(settings.get("log_channel", 0))
+        notice = settings.get("notice_target", DEFAULT_NOTICE_TARGET)
+        states.append(f"**Log channel:** {log_channel.mention if log_channel else 'not set'}")
+        states.append(f"**Scanner ❌ notices:** {'audit/log channel' if notice == 'log_channel' else 'same channel'}")
         await interaction.response.send_message("\n".join(states), ephemeral=True)
 
+    @app_commands.command(name="scanner_notice", description="Choose where ❌ deletion notices are posted")
+    @app_commands.guild_only()
+    @app_commands.describe(location="Where the scanner should post its ❌ notice")
+    @app_commands.choices(location=[
+        app_commands.Choice(name="Same channel as the deleted message", value="same_channel"),
+        app_commands.Choice(name="Audit/log channel", value="log_channel"),
+    ])
+    async def scanner_notice(self, interaction: discord.Interaction, location: app_commands.Choice[str]):
+        if not self._is_admin(interaction):
+            return await interaction.response.send_message("Administrator permission required.", ephemeral=True)
+        if self.bot.db is None:
+            return await interaction.response.send_message("MongoDB is required to persist settings.", ephemeral=True)
+        await self.bot.db["guild_settings"].update_one(
+            {"_id": str(interaction.guild_id)}, {"$set": {"notice_target": location.value}}, upsert=True)
+        self._invalidate_settings(interaction.guild_id)
+        msg = f"✅ Scanner ❌ notices will be posted in: **{location.name}**."
+        if location.value == "log_channel":
+            settings = await self._settings(interaction.guild_id)
+            if not interaction.guild.get_channel(settings.get("log_channel", 0)):
+                msg += "\n⚠️ No log channel is set yet — use `/setlogchannel`. Until then notices fall back to the same channel."
+        await interaction.response.send_message(msg, ephemeral=True)
+
+    # ------------------------------------------------------------------
+    # Event listeners
+    # ------------------------------------------------------------------
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
         guild = member.guild
@@ -177,12 +499,14 @@ class CommunityAdmin(commands.Cog):
         if await self._enabled(guild.id, "anti_raid") and len(joins) >= 5:
             await self._log(guild, "anti_raid_join_burst", {"joins_in_60_seconds": len(joins), "window_seconds": 60})
         if await self._enabled(guild.id, "audit_logs"):
-            await self._log(guild, "member_join", {"member_id": member.id, "account_created": member.created_at.isoformat()})
+            await self._log(guild, "member_join", {
+                "member_id": member.id, "member_name": str(member),
+                "account_created": member.created_at.isoformat()})
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
         if await self._enabled(member.guild.id, "audit_logs"):
-            await self._log(member.guild, "member_leave", {"member_id": member.id})
+            await self._log(member.guild, "member_leave", {"member_id": member.id, "member_name": str(member)})
 
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
@@ -192,7 +516,7 @@ class CommunityAdmin(commands.Cog):
         after_ids = {r.id for r in after.roles}
         if before_ids != after_ids:
             await self._log(after.guild, "member_roles_changed", {
-                "member_id": after.id,
+                "member_id": after.id, "member_name": str(after),
                 "added_role_ids": sorted(after_ids - before_ids),
                 "removed_role_ids": sorted(before_ids - after_ids),
             })
@@ -233,9 +557,12 @@ class CommunityAdmin(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message_delete(self, message):
+        if message.id in self._scan_deleted_ids:
+            return  # already recorded as content_scan_deleted
         if message.guild and not message.author.bot and await self._enabled(message.guild.id, "audit_logs"):
-            await self._log(message.guild, "message_deleted", {"message_id": message.id,
-                            "channel_id": message.channel.id, "author_id": message.author.id})
+            await self._log(message.guild, "message_deleted", {
+                "message_id": message.id, "channel_id": message.channel.id,
+                "author_id": message.author.id, "author_name": str(message.author)})
 
     @app_commands.command(name="restore_snapshot", description="Preview or restore a deleted role/channel snapshot")
     @app_commands.guild_only()
@@ -258,8 +585,8 @@ class CommunityAdmin(commands.Cog):
         if not confirm:
             label = record.get('details', {}).get('name', snapshot.get('name', 'unknown'))
             preview = (
-                f"Event: **{record['event']}**\n"
-                f"Deleted object: **{label}**\n"
+                f"Event: **{self._pretty(record['event'])}**\n"
+                f"Deleted object: **{discord.utils.escape_markdown(str(label))}**\n"
                 f"Snapshot ID: `{event_id}`\n\n"
                 "Run `/restore_snapshot` again with `confirm: true` to recreate it. "
                 "Note: the recreated object gets a new Discord ID."
@@ -287,11 +614,15 @@ class CommunityAdmin(commands.Cog):
                 "restored_name": restored.name, "restored_kind": snapshot.get("kind"),
             }, actor_id=interaction.user.id)
             await interaction.followup.send(
-                f"✅ Restored **{restored.name}**. Discord assigned a new ID: `{restored.id}`. Update any references or roles tied to the deleted object.",
-                ephemeral=True)
+                f"✅ Restored {restored.mention} (**{discord.utils.escape_markdown(restored.name)}**). "
+                "Discord treats it as a brand-new object, so update any references or roles tied to the deleted one.",
+                ephemeral=True, allowed_mentions=NO_PING)
         except (discord.Forbidden, discord.HTTPException, ValueError, KeyError) as exc:
             await interaction.followup.send(f"Restore failed: {str(exc)[:500]}", ephemeral=True)
 
+    # ------------------------------------------------------------------
+    # Reaction roles
+    # ------------------------------------------------------------------
     @app_commands.command(name="role_reaction_add", description="Attach an emoji role to an existing message")
     @app_commands.guild_only()
     async def role_reaction_add(self, interaction: discord.Interaction, message_id: str,
@@ -334,6 +665,9 @@ class CommunityAdmin(commands.Cog):
     async def on_raw_reaction_remove(self, payload):
         await self._apply_reaction_role(payload, False)
 
+    # ------------------------------------------------------------------
+    # Tickets
+    # ------------------------------------------------------------------
     @app_commands.command(name="ticket_open", description="Open a private support ticket")
     @app_commands.guild_only()
     async def ticket_open(self, interaction: discord.Interaction):
@@ -352,9 +686,11 @@ class CommunityAdmin(commands.Cog):
         try:
             channel = await guild.create_text_channel(
                 f"ticket-{interaction.user.name[:12]}".lower().replace(" ", "-"),
-                overwrites=overwrites, reason=f"Support ticket opened by {interaction.user.id}")
+                overwrites=overwrites, reason=f"Support ticket opened by {interaction.user} ({interaction.user.id})")
             await channel.send(f"{interaction.user.mention} opened a ticket. Staff can help here; use `/ticket_close` when resolved.")
-            await self._log(guild, "ticket_opened", {"channel_id": channel.id, "user_id": interaction.user.id})
+            await self._log(guild, "ticket_opened", {
+                "channel_id": channel.id, "name": channel.name,
+                "user_id": interaction.user.id, "user_name": str(interaction.user)})
             await interaction.followup.send(f"Your private ticket is {channel.mention}.", ephemeral=True)
         except discord.HTTPException as exc:
             await interaction.followup.send(f"Could not create ticket: {str(exc)[:300]}", ephemeral=True)
@@ -374,9 +710,13 @@ class CommunityAdmin(commands.Cog):
             if opener is not True:
                 return await interaction.response.send_message("You cannot close this ticket.", ephemeral=True)
         await interaction.response.send_message("Closing ticket…", ephemeral=True)
-        await self._log(interaction.guild, "ticket_closed", {"channel_id": channel.id, "closed_by": interaction.user.id})
-        await channel.delete(reason=f"Ticket closed by {interaction.user.id}")
+        await self._log(interaction.guild, "ticket_closed", {
+            "channel_id": channel.id, "name": channel.name, "closed_by": interaction.user.id})
+        await channel.delete(reason=f"Ticket closed by {interaction.user} ({interaction.user.id})")
 
+    # ------------------------------------------------------------------
+    # Reports & moderation helpers
+    # ------------------------------------------------------------------
     @app_commands.command(name="review_actions", description="Report logged actions by actor over a recent time window")
     @app_commands.guild_only()
     @app_commands.describe(hours="Look back up to 168 hours", actor="Optional actor to filter by")
@@ -390,10 +730,23 @@ class CommunityAdmin(commands.Cog):
         if actor:
             query["actor_id"] = actor.id
         rows = await self.bot.db["audit_events"].find(query).sort("timestamp", -1).to_list(length=50)
-        lines = [f"• `{r['timestamp'].strftime('%Y-%m-%d %H:%M UTC')}` **{r['event']}** — {r.get('details', {})} (event `{r.get('event_id', 'legacy')}`)" for r in rows]
+
+        guild = interaction.guild
+        lines, used = [], 0
+        for r in rows:
+            pairs = "; ".join(f"{k}: {v}" for k, v in self._detail_pairs(guild, r.get("details", {})))
+            by = f" — by {self._user_ref(guild, r['actor_id'])}" if r.get("actor_id") else ""
+            line = (f"• {self._ts(r['timestamp'])} **{self._pretty(r['event'])}**{by}"
+                    f" — {pairs or 'no details'} (event `{r.get('event_id', 'legacy')}`)")
+            if used + len(line) + 1 > 1700:
+                lines.append("…more records omitted.")
+                break
+            lines.append(line)
+            used += len(line) + 1
         text = "\n".join(lines) if lines else "No recorded actions match that filter."
         await interaction.response.send_message(
-            f"**Action report (last {hours}h, up to 50 records)**\n{text[:1700]}", ephemeral=True)
+            f"**Action report (last {hours}h, up to 50 records)**\n{text}",
+            ephemeral=True, allowed_mentions=NO_PING)
 
     @app_commands.command(name="untimeout", description="Remove a member's active timeout")
     @app_commands.guild_only()
@@ -403,7 +756,8 @@ class CommunityAdmin(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         try:
             await target.timeout(None, reason=reason[:500])
-            await self._log(interaction.guild, "untimeout", {"target_id": target.id, "reason": reason[:500]}, interaction.user.id)
+            await self._log(interaction.guild, "untimeout", {
+                "target_id": target.id, "target_name": str(target), "reason": reason[:500]}, interaction.user.id)
             await interaction.followup.send(f"✅ Removed timeout for {target.mention}.", ephemeral=True)
         except discord.HTTPException as exc:
             await interaction.followup.send(f"Could not remove timeout: {str(exc)[:300]}", ephemeral=True)
@@ -416,10 +770,13 @@ class CommunityAdmin(commands.Cog):
         try:
             user = await self.bot.fetch_user(int(user_id))
             invite = await interaction.channel.create_invite(max_age=86400, max_uses=1, unique=True,
-                                                             reason=f"Rejoin invite requested by {interaction.user.id}")
+                                                             reason=f"Rejoin invite requested by {interaction.user} ({interaction.user.id})")
             await user.send(f"You have been invited to rejoin **{interaction.guild.name}**: {invite.url}")
-            await self._log(interaction.guild, "unkick_reinvite_sent", {"target_id": user.id}, interaction.user.id)
-            await interaction.response.send_message("✅ Sent a one-use, 24-hour rejoin invite by DM.", ephemeral=True)
+            await self._log(interaction.guild, "unkick_reinvite_sent", {
+                "target_id": user.id, "target_name": str(user)}, interaction.user.id)
+            await interaction.response.send_message(
+                f"✅ Sent a one-use, 24-hour rejoin invite by DM to {user.mention}.",
+                ephemeral=True, allowed_mentions=NO_PING)
         except (ValueError, discord.Forbidden, discord.HTTPException) as exc:
             await interaction.response.send_message(f"Could not send rejoin invite: {str(exc)[:300]}", ephemeral=True)
 
