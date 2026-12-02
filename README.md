@@ -1,15 +1,22 @@
 # 🌌 Eternity — Discord moderation and community bot
 
-Eternity is a modular `discord.py` bot with moderation commands, MongoDB-backed cases, AI responses, and optional community tools. Optional tools are **off by default** and configured per server.
+Eternity is a modular `discord.py` bot with moderation commands, MongoDB-backed cases, AI responses, a silent PG-13+ content scanner, and optional community tools. Optional tools are **off by default** and configured per server.
 
 ## Optional community features
 
 Use `/feature_toggle` to turn on one feature and `/feature_status` to inspect settings:
 
 - **Anti-raid alerts**: records join bursts of at least five joins in 60 seconds; it does not automatically ban or kick members.
-- **Audit logs and recovery snapshots**: records observed member, role, channel, and message-delete metadata. Deleted roles and supported text/voice/category channels get a MongoDB snapshot. `/restore_snapshot` can preview or restore them with administrator approval.
+- **Audit logs and recovery snapshots**: records observed member, role, channel, and message-delete metadata with readable mentions and names where available. Deleted roles and supported text/voice/category channels get a MongoDB snapshot. `/restore_snapshot` can preview or restore them with administrator approval.
 - **Reaction roles**: enable and use `/role_reaction_add` in the channel with the message ID, emoji, and role.
 - **Tickets**: enable, then use `/ticket_open`; staff or the opener can use `/ticket_close`.
+- **Content scanner**: enable to run a silent background Gemma scanner on new and edited messages under a balanced **PG-13+** standard—allowing normal chat, banter, and mild slang while deleting NSFW/18+ content, scam/phishing/suspicious links, and severe harm beyond PG-13.
+
+### Scanner notices and audit readability
+
+When the silent content scanner deletes a message, it posts a notice starting with `❌` explaining why the message was removed. Administrators can use `/scanner_notice` to choose whether that `❌` notice posts in the **same channel** or the **audit/log channel**, with automatic fallback if a destination is unavailable.
+
+Audit embeds and `/review_actions` display users, channels, roles, and timestamps with mentions and readable names where possible, while keeping safe fallbacks when an entity is missing or uncached.
 
 ### Snapshot and restore limitations
 
@@ -25,15 +32,11 @@ Moderation commands save cases to MongoDB with UTC timestamps, actor, target, re
 
 ## Required Discord intents
 
-Enable the Discord **Server Members Intent** and existing **Message Content Intent** in the developer portal. Grant only the permissions needed: Manage Channels for tickets/restoring channels, Manage Messages for purge, Timeout Members, Kick/Ban Members, View Audit Log for ownership attribution, and Embed Links for reports/logging.
+Enable the Discord **Server Members Intent** and existing **Message Content Intent** in the developer portal. Grant only the permissions needed: Manage Channels for tickets/restoring channels, Manage Messages for purge and scanner deletions, Timeout Members, Kick/Ban Members, View Audit Log for ownership attribution, Add Reactions, and Embed Links for reports/logging.
 
 ## Rate limits and memory
 
-Anti-raid uses a small rolling 60-second in-memory join window. There are no polling jobs. The bot does not mass-ban users or attempt to evade Discord rate limits; do not loop bulk restore actions. Discord rate limits and permission hierarchy still apply.
-
-## Run and synchronize commands
-
-Install dependencies from `requirements.txt`; configure `ETERNITY_TOKEN` (or `DISCORD_TOKEN`), `GEMINI_API_KEY`, and optionally `MONGO_URI`; then run `python Eternity.py`. Use owner-only `?sync` to push slash commands to the current server, and `?sync global` to sync globally.
+Anti-raid uses a small rolling 60-second in-memory join window, and guild settings are briefly cached in memory to avoid repeated database lookups per message. There are no polling jobs. The bot does not mass-ban users or attempt to evade Discord rate limits; do not loop bulk restore actions. Discord rate limits and permission hierarchy still apply.
 
 ## Command reference
 
@@ -74,26 +77,4 @@ Most administration and utility actions are slash commands, and they are made av
 
 ### Community and optional feature commands
 
-- `/feature_toggle <feature> <enabled>` — Enable or disable a guild-scoped optional feature.
-- `/feature_status` — Display the enabled/disabled status of all optional features.
-- `/role_reaction_add <message_id> <emoji> <role>` — Attach an emoji-to-role mapping to an existing message.
-- `/ticket_open` — Open a private support ticket channel for the user.
-- `/ticket_close` — Close and delete the current ticket channel.
-- `/review_actions <hours> [actor]` — Review recent audit log events in a time window.
-- `/restore_snapshot <event_id> [confirm]` — Preview or restore a deleted role/channel snapshot. Requires admin/owner privileges.
-- `/untimeout <target> [reason]` — Remove an active timeout from a member and log the event.
-- `/unkick <user_id>` — Send a one-use invite to a kicked user so they can rejoin.
-
-### Automatic event-driven behavior
-
-- The bot watches for messages containing `Eternal` or `Victory` and adds a `💠` reaction.
-- If a message is exactly `protect the faction` or `?cosmicgif`, it posts a themed cosmic GIF link.
-- When the anti-raid and audit features are enabled, the bot logs join bursts, role changes, channel creation/deletion, role deletion, member leave, and deleted messages.
-
-## Resource use
-
-The optional features are event/command-driven and use bounded in-memory state, intended for a 512 MB host. Actual memory depends on the existing Python, Discord, and AI dependencies and workload.
-
-## License
-
-This project is licensed under the MIT License. See `LICENSE` for details.
+- `/feature_toggle <feature> <enabled>` — Enable
