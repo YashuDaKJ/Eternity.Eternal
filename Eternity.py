@@ -44,7 +44,7 @@ except ModuleNotFoundError as e:
 
     faction_data = FactionDataFallback()
 
-# Browser-like UA so Cloudflare/CDN never blocks downloads
+# Browser-like UA for downloads
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -52,15 +52,22 @@ DEFAULT_HEADERS = {
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 MAX_TRACKED_USERS = 300
 
-GEMINI_MODELS = (
-    'models/gemini-3.6-flash',
-    'models/gemini-3.5-flash-lite',
-    'models/gemini-3.5-flash',
-    'models/gemini-3.8-flash',
+DEFAULT_GEMINI_MODELS = ('models/gemini-3.5-flash-lite',)
+configured_models = [m.strip() for m in os.getenv('GEMINI_MODELS', '').split(',') if m.strip()]
+GEMINI_MODELS = tuple(
+    m if m.startswith('models/') else f'models/{m}'
+    for m in (configured_models or DEFAULT_GEMINI_MODELS)
 )
+GEMINI_LOCATION_PAUSE_SECONDS = int(os.getenv('GEMINI_LOCATION_PAUSE_SECONDS', '300'))
 
 NAME_PATTERN = re.compile(r"\beternity\b", re.IGNORECASE)
 _GENAI_LOCK = Lock()
+_location_blocked_until = 0.0
+
+
+def _is_location_error(error: str) -> bool:
+    low = error.lower()
+    return "user location is not supported" in low or "location is not supported" in low
 
 
 # ==========================================
@@ -106,6 +113,7 @@ if not API_KEYS:
     raise ValueError("At least one GEMINI API key must be set!")
 
 log(f"🔑 Loaded {len(API_KEYS)} Gemini API key(s).")
+log(f"🤖 Gemini chat models: {', '.join(GEMINI_MODELS)}")
 
 if PROXY_URL:
     discord.http.Route.BASE = PROXY_URL.rstrip('/')
@@ -114,8 +122,7 @@ else:
     log("⚠️ No DISCORD_PROXY_URL set — REST calls go directly to Discord.")
 
 
-# Optional: route Gemini API calls through your own proxy (like DISCORD_PROXY_URL does for Discord).
-# Useful when the host's region is rejected with "User location is not supported".
+# Gemini-specific endpoint, separate from the Discord proxy.
 GEMINI_API_ENDPOINT = os.getenv('GEMINI_API_ENDPOINT', '').strip().rstrip('/')
 if GEMINI_API_ENDPOINT:
     log(f"🌐 Gemini API proxy active: {GEMINI_API_ENDPOINT}")
@@ -161,7 +168,6 @@ class EternityBot(commands.Bot):
         self.profiles = None
         self.conversation_history = {}
         self.chat_cooldowns = {}
-        # Shared with cogs (the silent scanner in cogs/moderation.py uses these)
         self.API_KEYS = API_KEYS
         self.GENAI_LOCK = _GENAI_LOCK
         self.configure_genai = _configure_genai
@@ -201,7 +207,6 @@ class EternityBot(commands.Bot):
             self.db_client.close()
         await super().close()
 
-    # ---------- Gemini (chat) ----------
     def _remember(self, user_id, role: str, text: str):
         if user_id not in self.conversation_history:
             if len(self.conversation_history) >= MAX_TRACKED_USERS:
@@ -213,6 +218,8 @@ class EternityBot(commands.Bot):
             self.conversation_history[user_id] = history[-15:]
 
     async def get_gemini_response(self, user_message: str, user_id, attachment_data=None) -> str:
+        global _location_blocked_until
+
         instructions = (
             f"{self.SYSTEM_PROMPT}\n\nCore Faction Knowledge Base:\n"
             f"{getattr(faction_data, 'FACTION_PROMPT', '')}"
@@ -225,9 +232,15 @@ class EternityBot(commands.Bot):
         else:
             contents = [user_message, attachment_data]
 
+        if time.monotonic() < _location_blocked_until:
+            if track and self.conversation_history.get(user_id):
+                self.conversation_history[user_id].pop()
+            return "💠 The AI service is temporarily unavailable due to a regional restriction. Please try again shortly."
+
         keys_to_try = API_KEYS.copy()
         random.shuffle(keys_to_try)
 
+        location_error_seen = False
         for key in keys_to_try:
             for model_name in GEMINI_MODELS:
                 try:
@@ -244,23 +257,26 @@ class EternityBot(commands.Bot):
                 except Exception as e:
                     err = str(e)
                     log(f"❌ Gemini error ({model_name}): {err[:300]}")
+                    if _is_location_error(err):
+                        location_error_seen = True
+                        _location_blocked_until = time.monotonic() + GEMINI_LOCATION_PAUSE_SECONDS
+                        log(f"⚠️ Gemini location restriction detected — pausing chat API calls for {GEMINI_LOCATION_PAUSE_SECONDS}s")
+                        break
                     if "429" in err or "quota" in err.lower() or "resource_exhausted" in err.lower():
                         await asyncio.sleep(2)
-                    continue
+            if location_error_seen:
+                break
 
         if track and self.conversation_history.get(user_id):
             self.conversation_history[user_id].pop()
-        return "💠 The AI service is temporarily unavailable. Please try again shortly."
+        return "💠 The AI service is temporarily unavailable due to a regional restriction or quota issue. Please try again shortly."
 
-    # ---------- Silent scanner (engine lives in cogs/moderation.py) ----------
     async def _scan_gate(self, message: discord.Message) -> bool:
-        """Runs the scanner through the CommunityAdmin cog. True = message was deleted."""
         cog = self.get_cog("CommunityAdmin")
         if cog is None:
             return False
         return await cog.scan_and_enforce(message)
 
-    # ---------- Error handling ----------
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError):
         if isinstance(error, commands.CommandNotFound):
             return
@@ -286,29 +302,23 @@ class EternityBot(commands.Bot):
             activity=discord.Activity(type=discord.ActivityType.watching, name="over ETERNAL")
         )
 
-    # ---------- Message handling ----------
     async def on_message(self, message: discord.Message):
         if message.author.bot:
             return
 
-        # Silent scanner runs FIRST (before the @everyone early-return, so scam pings are still checked).
-        # Anything that goes wrong inside is swallowed so chat never breaks.
         if message.guild is not None:
             try:
                 if await self._scan_gate(message):
-                    return  # message was deleted — don't reply to it or run commands from it
+                    return
             except Exception as e:
                 log(f"🛡️ Scanner gate error (ignored): {e!r}")
 
         if message.mention_everyone:
             return
 
-        # TEMP DEBUG LOG
         log(f"📩 msg from {message.author} in {message.channel.id}: {message.content[:80]!r}")
 
         is_dm = message.guild is None
-
-        # DMs: allow OWNER_ID, block everyone else
         if is_dm and message.author.id != OWNER_ID:
             try:
                 await message.reply("🔒 Direct messages are disabled for AI processing.")
@@ -316,7 +326,6 @@ class EternityBot(commands.Bot):
                 pass
             return
 
-        # Commands (only if valid command)
         if message.content.startswith(self.command_prefix):
             ctx = await self.get_context(message)
             if ctx.valid:
@@ -328,9 +337,8 @@ class EternityBot(commands.Bot):
             return
 
         is_gif = ("tenor.com" in content_lower or "giphy.com" in content_lower
-                  or any(a.filename.lower().endswith('.gif') for a in message.attachments))
+                   or any(a.filename.lower().endswith('.gif') for a in message.attachments))
 
-        # Pinged OR replying to one of the bot's messages
         is_pinged_or_replied = self.user.mentioned_in(message)
         if not is_pinged_or_replied and message.reference:
             replied_to = message.reference.resolved or message.reference.cached_message
@@ -349,12 +357,10 @@ class EternityBot(commands.Bot):
             or is_pinged_or_replied
             or name_called
         )
-        # TEMP DEBUG LOG
         log(f"🔍 DM={is_dm} | ping={is_pinged_or_replied} | name={name_called} | reply={should_reply}")
         if not should_reply:
             return
 
-        # Cooldown
         now = time.time()
         last = self.chat_cooldowns.get(message.author.id)
         if last is not None and now - last < 5:
@@ -398,15 +404,12 @@ class EternityBot(commands.Bot):
                     except Exception as e:
                         log(f"Attachment download failed: {e}")
 
-                # TEMP DEBUG LOG
                 log("🤖 Calling Gemini...")
                 answer = await self.get_gemini_response(clean, message.author.id, attachment)
-                # TEMP DEBUG LOG
                 log(f"💬 Gemini answered ({len(answer)} chars). Sending reply...")
 
                 for i in range(0, len(answer), 1900):
                     await message.reply(answer[i:i + 1900], mention_author=False)
-                # TEMP DEBUG LOG
                 log("✅ Reply sent!")
 
         except discord.errors.HTTPException as http_err:
@@ -470,5 +473,5 @@ async def start_gateway():
             await asyncio.sleep(15)
 
 
-if __name__ == "__main__":
+if __name__ == "__main":
     asyncio.run(start_gateway())
