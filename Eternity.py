@@ -114,9 +114,25 @@ else:
     log("⚠️ No DISCORD_PROXY_URL set — REST calls go directly to Discord.")
 
 
+# Optional: route Gemini API calls through your own proxy (like DISCORD_PROXY_URL does for Discord).
+# Useful when the host's region is rejected with "User location is not supported".
+GEMINI_API_ENDPOINT = os.getenv('GEMINI_API_ENDPOINT', '').strip().rstrip('/')
+if GEMINI_API_ENDPOINT:
+    log(f"🌐 Gemini API proxy active: {GEMINI_API_ENDPOINT}")
+
+
+def _configure_genai(api_key: str):
+    """Must be called while holding _GENAI_LOCK."""
+    if GEMINI_API_ENDPOINT:
+        genai.configure(api_key=api_key, transport='rest',
+                        client_options={'api_endpoint': GEMINI_API_ENDPOINT})
+    else:
+        genai.configure(api_key=api_key)
+
+
 def _call_gemini_sync(api_key: str, model_name: str, system_instruction: str, contents) -> str:
     with _GENAI_LOCK:
-        genai.configure(api_key=api_key)
+        _configure_genai(api_key)
         model = genai.GenerativeModel(
             model_name=model_name,
             system_instruction=system_instruction
@@ -148,6 +164,7 @@ class EternityBot(commands.Bot):
         # Shared with cogs (the silent scanner in cogs/moderation.py uses these)
         self.API_KEYS = API_KEYS
         self.GENAI_LOCK = _GENAI_LOCK
+        self.configure_genai = _configure_genai
 
     async def setup_hook(self):
         self.session = aiohttp.ClientSession(headers=DEFAULT_HEADERS)
