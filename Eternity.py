@@ -168,9 +168,11 @@ class EternityBot(commands.Bot):
         self.profiles = None
         self.conversation_history = {}
         self.chat_cooldowns = {}
+        # Shared with cogs (the silent scanner in cogs/moderation.py uses API_KEYS and session)
         self.API_KEYS = API_KEYS
         self.GENAI_LOCK = _GENAI_LOCK
         self.configure_genai = _configure_genai
+        self._scan_tasks = set()
 
     async def setup_hook(self):
         self.session = aiohttp.ClientSession(headers=DEFAULT_HEADERS)
@@ -271,11 +273,24 @@ class EternityBot(commands.Bot):
             self.conversation_history[user_id].pop()
         return "💠 The AI service is temporarily unavailable due to a regional restriction or quota issue. Please try again shortly."
 
+    # ---------- Silent scanner (engine lives in cogs/moderation.py) ----------
     async def _scan_gate(self, message: discord.Message) -> bool:
+        """Runs the scanner through the CommunityAdmin cog. True = message was deleted."""
         cog = self.get_cog("CommunityAdmin")
         if cog is None:
             return False
         return await cog.scan_and_enforce(message)
+
+    def _spawn_scan(self, message: discord.Message):
+        task = asyncio.create_task(self._scan_task(message))
+        self._scan_tasks.add(task)               # keep a reference so it isn't garbage-collected
+        task.add_done_callback(self._scan_tasks.discard)
+
+    async def _scan_task(self, message: discord.Message):
+        try:
+            await self._scan_gate(message)
+        except Exception as e:
+            log(f"🛡️ Scanner gate error (ignored): {e!r}")
 
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError):
         if isinstance(error, commands.CommandNotFound):
@@ -306,12 +321,10 @@ class EternityBot(commands.Bot):
         if message.author.bot:
             return
 
+        # Silent scanner runs in the background so it never delays chat or commands.
+        # (Placed before the @everyone early-return so scam pings are still checked.)
         if message.guild is not None:
-            try:
-                if await self._scan_gate(message):
-                    return
-            except Exception as e:
-                log(f"🛡️ Scanner gate error (ignored): {e!r}")
+            self._spawn_scan(message)
 
         if message.mention_everyone:
             return
@@ -337,7 +350,7 @@ class EternityBot(commands.Bot):
             return
 
         is_gif = ("tenor.com" in content_lower or "giphy.com" in content_lower
-                   or any(a.filename.lower().endswith('.gif') for a in message.attachments))
+                  or any(a.filename.lower().endswith('.gif') for a in message.attachments))
 
         is_pinged_or_replied = self.user.mentioned_in(message)
         if not is_pinged_or_replied and message.reference:
@@ -408,6 +421,11 @@ class EternityBot(commands.Bot):
                 answer = await self.get_gemini_response(clean, message.author.id, attachment)
                 log(f"💬 Gemini answered ({len(answer)} chars). Sending reply...")
 
+                # If the silent scanner deleted this message meanwhile, don't reply to it.
+                scan_cog = self.get_cog("CommunityAdmin")
+                if scan_cog is not None and message.id in scan_cog._scan_deleted_ids:
+                    return
+
                 for i in range(0, len(answer), 1900):
                     await message.reply(answer[i:i + 1900], mention_author=False)
                 log("✅ Reply sent!")
@@ -474,4 +492,4 @@ async def start_gateway():
 
 
 if __name__ == "__main__":
-    asyncio.run(start_gateway()) 
+    asyncio.run(start_gateway())
