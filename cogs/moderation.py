@@ -75,15 +75,15 @@ Output ONLY one JSON object, no markdown, no extra text:
 # These defaults are appended as fallbacks. Verify names via the Gemini API model list.
 DEFAULT_GEMMA_MODELS = ('models/gemma-4-26b-a4b-it', 'models/gemma-4-31b-it')
 # Last-resort backup if every Gemma model fails (e.g. Gemma not available to your key/region).
-# Override with MODERATION_FALLBACK_MODEL; set it to "none" to disable.
-DEFAULT_FALLBACK_MODEL = 'models/gemini-3.5-flash-lite'
+# Override with MODERATION_FALLBACK_MODEL (comma-separated); set it to "none" to disable.
+DEFAULT_FALLBACK_MODEL = 'models/gemini-3.5-flash-lite,models/gemini-3.5-flash'
 
 
 def _build_gemma_models() -> tuple:
     configured = [m.strip() for m in os.getenv('GEMMA_MODERATION_MODEL', '').split(',') if m.strip()]
     seen, ordered = set(), []
     fallback = os.getenv('MODERATION_FALLBACK_MODEL', DEFAULT_FALLBACK_MODEL).strip()
-    extra = [] if fallback.lower() in ('', 'none', 'off') else [fallback]
+    extra = [] if fallback.lower() in ('', 'none', 'off') else [m.strip() for m in fallback.split(',') if m.strip()]
     for name in configured + list(DEFAULT_GEMMA_MODELS) + extra:
         if not name.startswith('models/'):
             name = f'models/{name}'
@@ -104,10 +104,11 @@ GEMINI_REST_BASE = os.getenv('GEMINI_API_ENDPOINT', '').strip().rstrip('/') or '
 SCAN_FETCH_PREVIEWS = _env_flag('MODERATION_FETCH_LINK_PREVIEW', True)
 SCAN_IMAGES = _env_flag('MODERATION_SCAN_IMAGES', True)
 SCAN_TIMEOUT = 30                      # seconds for the whole model call chain (scans run in the background)
-SCAN_CALL_TIMEOUT = 20                 # seconds for a single API request
+SCAN_CALL_TIMEOUT = 12                 # seconds for a single API request
+MODEL_COOLDOWN_SECONDS = 90            # a busy/overloaded model is skipped this long
 MAX_PENDING_SCANS = 25                 # beyond this, new scans are skipped (fail-open) instead of queuing
 SCAN_FAIL_LIMIT = 3                    # consecutive failures before the scanner pauses itself
-SCAN_PAUSE_SECONDS = 120               # pause length (messages are allowed meanwhile)
+SCAN_PAUSE_SECONDS = 45                # pause length; unchecked messages go to the retry queue
 MAX_SCAN_URLS = 3
 MAX_SCAN_TEXT = 1500
 MAX_SCAN_IMAGE_BYTES = 4 * 1024 * 1024
@@ -116,6 +117,23 @@ MIN_SCAN_CHARS = 3
 
 URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 GIF_HOSTS = ("tenor.com", "giphy.com", "gfycat.com")
+
+# ---- Local rules: instant, no AI call, work even when the API is down ----
+# Kept conservative on purpose so normal chat is never hit. Tune via MODERATION_BLOCKED_EXTENSIONS.
+BLOCKED_EXTENSIONS = tuple(
+    e.strip().lower() for e in os.getenv(
+        'MODERATION_BLOCKED_EXTENSIONS', '.exe,.scr,.bat,.cmd,.msi,.vbs,.ps1,.pif').split(',') if e.strip())
+# Look-alike / bait HOSTNAMES (real discord.gift, discord.com, steamcommunity.com etc. do not match).
+LOOKALIKE_HOST_PATTERN = re.compile(
+    r"dlscord|disc0rd|discorcl|discorrd|dicsord|discrod|discordd|"
+    r"discord-?(?:gifts?|nitro|airdrop)|discordnitro|nitro-?(?:gifts?|free)|free-?nitro|"
+    r"steamcommunn|steamcomunity|steamcommunlty|steamcommuniity|steamgift|robloxx|rob1ox",
+    re.IGNORECASE)
+# Strong scam bait phrases; only counted when the message also contains a link.
+SCAM_BAIT_PATTERN = re.compile(
+    r"free\s+nitro|nitro\s+(?:giveaway|gift)|free\s+robux|robux\s+generator|steam\s+gift|"
+    r"double\s+your\s+(?:btc|eth|crypto|bitcoin)|crypto\s+giveaway",
+    re.IGNORECASE)
 
 
 # ==========================================
@@ -260,6 +278,7 @@ class Moderation(commands.Cog):
         self._scan_failures = 0
         self._scan_paused_until = 0.0
         self._scan_pending = 0
+        self._model_cooldown = {}   # model name -> monotonic time until which it is skipped
 
     async def cog_load(self):
         log(f"🛡️ Silent scanner models: {', '.join(GEMMA_MODELS)}")
@@ -320,8 +339,9 @@ class Moderation(commands.Cog):
         except Exception:
             return "preview unavailable"
 
-    async def _build_scan_payload(self, message: discord.Message):
-        """Return None when there is nothing worth scanning (e.g. GIF-only messages)."""
+    def _scan_parts(self, message: discord.Message):
+        """Cheap, network-free split of a message into text / links / images / other files.
+        GIF links and GIF attachments are dropped here, so they are never scanned."""
         raw = message.content or ""
 
         urls = []
@@ -345,7 +365,37 @@ class Moderation(commands.Cog):
                 images.append(att)
             else:
                 others.append(att)
+        return text, urls, images, others
 
+    def _is_scannable(self, message: discord.Message) -> bool:
+        text, urls, images, _others = self._scan_parts(message)
+        return len(text) >= MIN_SCAN_CHARS or bool(urls) or bool(images)
+
+    def _local_check(self, message: discord.Message):
+        """Return a user-facing reason if local rules flag the message, else None. Never raises."""
+        try:
+            for att in message.attachments:
+                if BLOCKED_EXTENSIONS and att.filename.lower().endswith(BLOCKED_EXTENSIONS):
+                    return "Executable files can be malware, so they aren't allowed here."
+            raw = message.content or ""
+            urls = [_clean_url(u) for u in URL_PATTERN.findall(raw)]
+            urls = [u for u in urls if u and not is_gif_url(u)]
+            for u in urls:
+                host = (urlparse(u).hostname or "").lower()
+                if LOOKALIKE_HOST_PATTERN.search(host):
+                    return "That link imitates a well-known site and looks like phishing."
+            if urls and SCAM_BAIT_PATTERN.search(raw):
+                return "That looks like a fake giveaway or scam link."
+        except Exception:
+            pass
+        return None
+
+    def scanner_paused(self) -> bool:
+        return time.monotonic() < self._scan_paused_until
+
+    async def _build_scan_payload(self, message: discord.Message):
+        """Return None when there is nothing worth scanning (e.g. GIF-only messages)."""
+        text, urls, images, others = self._scan_parts(message)
         if len(text) < MIN_SCAN_CHARS and not urls and not images:
             return None
 
@@ -417,16 +467,18 @@ class Moderation(commands.Cog):
         return "".join(out).strip()
 
     async def _call_gemma(self, prompt: str, image=None):
-        """Try each key/model; returns raw text or None. Image attempt first, then text-only.
-        A model that returns 404 (wrong/retired name) is skipped for the rest of this call."""
+        """Try the models in order; returns raw text or None. Image attempt first, then text-only.
+        A model that is overloaded (503), timing out or retired (404) goes on a short cooldown, so the
+        next scans skip straight to a model that is answering (e.g. the Gemini fallback)."""
         keys = self.bot.API_KEYS.copy()
         random.shuffle(keys)
-        dead_models = set()
         for attempt_image in ([image, None] if image else [None]):
-            for key in keys:
-                for model_name in GEMMA_MODELS:
-                    if model_name in dead_models:
-                        continue
+            now = time.monotonic()
+            candidates = [m for m in GEMMA_MODELS if self._model_cooldown.get(m, 0.0) <= now]
+            if not candidates:
+                candidates = list(GEMMA_MODELS)   # everything is cooling down: probe again anyway
+            for model_name in candidates:
+                for key in keys:
                     try:
                         raw = await self._gemma_request(key, model_name, prompt, attempt_image)
                         if raw:
@@ -436,40 +488,59 @@ class Moderation(commands.Cog):
                         log(f"🛡️ Scanner error ({model_name}): {err[:200]}")
                         low = err.lower()
                         if "http 404" in low or "not found" in low:
-                            dead_models.add(model_name)
-            if len(dead_models) >= len(GEMMA_MODELS):
-                break
+                            self._model_cooldown[model_name] = time.monotonic() + 3600   # wrong/retired name
+                            break
+                        if ("http 503" in low or "http 500" in low or "unavailable" in low
+                                or "timeout" in low or "timed out" in low):
+                            # Model-wide problem: other keys won't help, move on to the next model.
+                            self._model_cooldown[model_name] = time.monotonic() + MODEL_COOLDOWN_SECONDS
+                            log(f"🛡️ {model_name} is busy — skipping it for {MODEL_COOLDOWN_SECONDS}s.")
+                            break
         return None
 
     async def scan_message(self, message: discord.Message) -> dict:
-        """Classify a message. NEVER raises; on any problem returns ALLOW (fail-open).
-        Result keys: action, reason, scanned (model answered validly), has_links."""
-        result = {"action": "ALLOW", "reason": "", "scanned": False, "has_links": False}
+        """Classify a message. NEVER raises.
+        Result keys: action, reason, scanned (a model gave a valid answer), has_links,
+        failed (there WAS something to check but the AI couldn't — the caller should retry later)."""
+        result = {"action": "ALLOW", "reason": "", "scanned": False, "has_links": False, "failed": False}
+
+        # 1) Local rules first: instant, and they still work when the AI is down.
+        local_reason = self._local_check(message)
+        if local_reason:
+            result.update(action="DELETE", reason=local_reason, scanned=True)
+            return result
+
+        # 2) Cooling down / backlog: don't call the API, but ask for a retry if worth checking.
         if time.monotonic() < self._scan_paused_until or self._scan_pending >= MAX_PENDING_SCANS:
-            return result  # cooling down after failures, or backlog too large: fail-open
+            result["failed"] = self._is_scannable(message)
+            return result
+
         self._scan_pending += 1
         try:
             payload = await self._build_scan_payload(message)
             if payload is None:
                 return result
             result["has_links"] = payload["has_links"]
+            result["failed"] = True            # stays True until a valid answer arrives
             async with self.scan_semaphore:
                 raw = await asyncio.wait_for(
                     self._call_gemma(payload["prompt"], payload["image"]), timeout=SCAN_TIMEOUT)
             if raw is None:
-                log("🛡️ Scanner: no model answered — allowing message.")
+                log("🛡️ Scanner: no model answered — will retry this message shortly.")
                 self._note_scan_failure()
                 return result
             self._scan_failures = 0
             parsed = parse_moderation_response(raw)
             if not parsed["ok"]:
-                log("🛡️ Scanner: malformed model output — allowing message.")
+                log("🛡️ Scanner: malformed model output — will retry this message shortly.")
+            else:
+                result["failed"] = False
             result.update(action=parsed["action"], reason=parsed["reason"], scanned=parsed["ok"])
         except asyncio.TimeoutError:
-            log("🛡️ Scanner timed out — allowing message.")
+            log("🛡️ Scanner timed out — will retry this message shortly.")
             self._note_scan_failure()
         except Exception as e:
-            log(f"🛡️ Scanner failure (allowed): {e!r}")
+            log(f"🛡️ Scanner failure (will retry): {e!r}")
         finally:
             self._scan_pending -= 1
         return result
@@ -480,7 +551,7 @@ class Moderation(commands.Cog):
             self._scan_failures = 0
             self._scan_paused_until = time.monotonic() + SCAN_PAUSE_SECONDS
             log(f"🛡️ Scanner failed {SCAN_FAIL_LIMIT}x in a row — pausing it for {SCAN_PAUSE_SECONDS}s "
-                "(messages are allowed meanwhile).")
+                "(unchecked messages are queued for retry).")
 
     # ---------- helpers ----------
     def _is_authorized(self, interaction: discord.Interaction) -> bool:
