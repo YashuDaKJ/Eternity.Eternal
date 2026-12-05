@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import html
 import ipaddress
 import json
@@ -15,7 +16,6 @@ import aiohttp
 import discord
 from discord import app_commands, ui
 from discord.ext import commands
-import google.generativeai as genai
 from pymongo import ReturnDocument
 
 MAX_TIMEOUT_MIN = 40320  # Discord's 28 day limit
@@ -72,7 +72,7 @@ Output ONLY one JSON object, no markdown, no extra text:
 
 # ---- Silent scanner config ----
 # GEMMA_MODERATION_MODEL may be one model or a comma-separated list (tried in order).
-# These defaults are appended as fallbacks. Verify names with genai.list_models().
+# These defaults are appended as fallbacks. Verify names via the Gemini API model list.
 DEFAULT_GEMMA_MODELS = ('models/gemma-4-26b-a4b-it', 'models/gemma-4-31b-it')
 # Last-resort backup if every Gemma model fails (e.g. Gemma not available to your key/region).
 # Override with MODERATION_FALLBACK_MODEL; set it to "none" to disable.
@@ -98,10 +98,14 @@ def _env_flag(name: str, default: bool) -> bool:
 
 
 GEMMA_MODELS = _build_gemma_models()
+# The scanner talks to the Gemini REST API directly (async, no shared SDK lock), through your
+# Cloudflare proxy when GEMINI_API_ENDPOINT is set.
+GEMINI_REST_BASE = os.getenv('GEMINI_API_ENDPOINT', '').strip().rstrip('/') or 'https://generativelanguage.googleapis.com'
 SCAN_FETCH_PREVIEWS = _env_flag('MODERATION_FETCH_LINK_PREVIEW', True)
 SCAN_IMAGES = _env_flag('MODERATION_SCAN_IMAGES', True)
-SCAN_TIMEOUT = 12                      # seconds for the whole model call chain (keeps chat snappy)
-SCAN_CALL_TIMEOUT = 8                  # seconds for a single API request
+SCAN_TIMEOUT = 30                      # seconds for the whole model call chain (scans run in the background)
+SCAN_CALL_TIMEOUT = 20                 # seconds for a single API request
+MAX_PENDING_SCANS = 25                 # beyond this, new scans are skipped (fail-open) instead of queuing
 SCAN_FAIL_LIMIT = 3                    # consecutive failures before the scanner pauses itself
 SCAN_PAUSE_SECONDS = 120               # pause length (messages are allowed meanwhile)
 MAX_SCAN_URLS = 3
@@ -176,27 +180,6 @@ async def _is_public_host(host: str) -> bool:
         if not ip.is_global:
             return False
     return True
-
-
-
-def _call_gemma_sync(lock, configure, api_key: str, model_name: str, prompt: str, image=None) -> str:
-    """Silent scanner call. Gemma models don't accept system_instruction, so the
-    moderation prompt is sent inline as the user content. Never touches chat history."""
-    contents = [prompt, image] if image else [prompt]
-    with lock:
-        configure(api_key)
-        model = genai.GenerativeModel(model_name=model_name)
-        response = model.generate_content(
-            contents,
-            generation_config={"temperature": 0.0, "max_output_tokens": 512},
-            request_options={"timeout": SCAN_CALL_TIMEOUT},
-        )
-    try:
-        return (response.text or "").strip()
-    except ValueError:
-        return ""
-
-
 
 
 def _trim(text: str, n: int) -> str:
@@ -276,6 +259,7 @@ class Moderation(commands.Cog):
         self.scan_semaphore = asyncio.Semaphore(3)
         self._scan_failures = 0
         self._scan_paused_until = 0.0
+        self._scan_pending = 0
 
     async def cog_load(self):
         log(f"🛡️ Silent scanner models: {', '.join(GEMMA_MODELS)}")
@@ -405,6 +389,33 @@ class Moderation(commands.Cog):
 
         return {"prompt": "\n".join(lines), "image": image, "has_links": bool(urls)}
 
+    async def _gemma_request(self, key: str, model_name: str, prompt: str, image=None) -> str:
+        """One async REST call. Returns the text ('' if empty/blocked); raises on HTTP/network errors."""
+        parts = [{"text": prompt}]
+        if image:
+            parts.append({"inline_data": {"mime_type": image["mime_type"],
+                                          "data": base64.b64encode(image["data"]).decode()}})
+        body = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 512},
+        }
+        url = f"{GEMINI_REST_BASE}/v1beta/{model_name}:generateContent"
+        timeout = aiohttp.ClientTimeout(total=SCAN_CALL_TIMEOUT)
+        async with self.bot.session.post(url, json=body, headers={"x-goog-api-key": key},
+                                         timeout=timeout) as resp:
+            text = await resp.text()
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}: {text[:200]}")
+        data = json.loads(text)
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return ""
+        out = []
+        for part in (candidates[0].get("content") or {}).get("parts") or []:
+            if part.get("text") and not part.get("thought"):
+                out.append(part["text"])
+        return "".join(out).strip()
+
     async def _call_gemma(self, prompt: str, image=None):
         """Try each key/model; returns raw text or None. Image attempt first, then text-only.
         A model that returns 404 (wrong/retired name) is skipped for the rest of this call."""
@@ -417,18 +428,14 @@ class Moderation(commands.Cog):
                     if model_name in dead_models:
                         continue
                     try:
-                        raw = await asyncio.to_thread(
-                            _call_gemma_sync, self.bot.GENAI_LOCK, self.bot.configure_genai, key, model_name, prompt, attempt_image)
+                        raw = await self._gemma_request(key, model_name, prompt, attempt_image)
                         if raw:
                             return raw
                     except Exception as e:
-                        err = str(e)
+                        err = str(e) or type(e).__name__
                         log(f"🛡️ Scanner error ({model_name}): {err[:200]}")
                         low = err.lower()
-                        # A 404 means a wrong/retired model name: skip it for the rest of this call.
-                        # "location is not supported" depends on the outgoing IP and can be transient,
-                        # so it is retried instead of being treated as permanent.
-                        if "404" in low or "not found" in low:
+                        if "http 404" in low or "not found" in low:
                             dead_models.add(model_name)
             if len(dead_models) >= len(GEMMA_MODELS):
                 break
@@ -438,8 +445,9 @@ class Moderation(commands.Cog):
         """Classify a message. NEVER raises; on any problem returns ALLOW (fail-open).
         Result keys: action, reason, scanned (model answered validly), has_links."""
         result = {"action": "ALLOW", "reason": "", "scanned": False, "has_links": False}
-        if time.monotonic() < self._scan_paused_until:
-            return result  # scanner is cooling down after repeated failures; don't slow chat
+        if time.monotonic() < self._scan_paused_until or self._scan_pending >= MAX_PENDING_SCANS:
+            return result  # cooling down after failures, or backlog too large: fail-open
+        self._scan_pending += 1
         try:
             payload = await self._build_scan_payload(message)
             if payload is None:
@@ -462,6 +470,8 @@ class Moderation(commands.Cog):
             self._note_scan_failure()
         except Exception as e:
             log(f"🛡️ Scanner failure (allowed): {e!r}")
+        finally:
+            self._scan_pending -= 1
         return result
 
     def _note_scan_failure(self):
