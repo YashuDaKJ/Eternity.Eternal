@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 import time
@@ -16,6 +17,11 @@ NOTICE_TARGETS = ("same_channel", "log_channel")
 _env_target = os.getenv("MODERATION_NOTICE_DEFAULT", "same_channel").strip().lower()
 DEFAULT_NOTICE_TARGET = _env_target if _env_target in NOTICE_TARGETS else "same_channel"
 NOTICE_DELETE_AFTER = 30          # seconds; only applies to same-channel notices
+# Messages the AI couldn't check are re-scanned for a while, then deleted afterwards if bad.
+RETRY_INTERVAL = 15               # seconds between retry rounds
+RETRY_WINDOW = 600                # give up on a message after this many seconds
+RETRY_PER_ROUND = 4               # messages re-scanned per round (protects API quota)
+RETRY_QUEUE_MAX = 200
 DEFAULT_REASON = "It appeared to break this community's PG-13+ guidelines."
 SETTINGS_TTL = 30                 # seconds of per-guild settings caching
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
@@ -42,6 +48,8 @@ class CommunityAdmin(commands.Cog):
         self.recent_joins = defaultdict(deque)
         self._settings_cache = {}                       # guild_id -> (timestamp, doc)
         self._scan_deleted_ids = deque(maxlen=200)      # avoid double-logging scanner deletions
+        self._retry_queue = deque(maxlen=RETRY_QUEUE_MAX)  # (message, first_failed_monotonic)
+        self._retry_task = None
 
     # ------------------------------------------------------------------
     # Permissions
@@ -268,9 +276,16 @@ class CommunityAdmin(commands.Cog):
         except (discord.Forbidden, discord.NotFound, discord.HTTPException):
             return False
 
+    async def cog_load(self):
+        self._retry_task = asyncio.create_task(self._retry_loop())
+
+    async def cog_unload(self):
+        if self._retry_task:
+            self._retry_task.cancel()
+
     async def scan_and_enforce(self, message: discord.Message) -> bool:
         """Called from the main bot's on_message (and on edits). Returns True if the message was deleted.
-        Never raises: every failure path degrades to 'leave the message alone'."""
+        Never raises. If the AI couldn't check the message, it is queued and re-scanned shortly."""
         try:
             guild = message.guild
             if guild is None or message.author.bot or self.bot.db is None:
@@ -283,18 +298,58 @@ class CommunityAdmin(commands.Cog):
                 return False
             result = await scanner.scan_message(message)
 
-            if result.get("action") == "DELETE":
-                return await self._enforce_deletion(message, result.get("reason"))
-
-            # Clean link(s): silent ✅ reaction only — no message.
-            if result.get("scanned") and result.get("has_links"):
-                try:
-                    await message.add_reaction("✅")
-                except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-                    pass
+            if result.get("failed"):
+                self._retry_queue.append((message, time.monotonic()))
+                return False
+            return await self._apply_result(message, result)
         except Exception as exc:
             _print(f"🛡️ scan_and_enforce error (ignored): {exc!r}")
         return False
+
+    async def _apply_result(self, message: discord.Message, result: dict) -> bool:
+        if result.get("action") == "DELETE":
+            return await self._enforce_deletion(message, result.get("reason"))
+        # Clean link(s): silent ✅ reaction only — no message.
+        if result.get("scanned") and result.get("has_links"):
+            try:
+                await message.add_reaction("✅")
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                pass
+        return False
+
+    async def _retry_loop(self):
+        """Re-scan messages the AI couldn't check (overload, timeouts, pauses) for up to RETRY_WINDOW."""
+        await self.bot.wait_until_ready()
+        while True:
+            try:
+                await asyncio.sleep(RETRY_INTERVAL)
+                if not self._retry_queue:
+                    continue
+                scanner = self.bot.get_cog("Moderation")
+                if scanner is None or scanner.scanner_paused():
+                    continue
+                for _ in range(min(RETRY_PER_ROUND, len(self._retry_queue))):
+                    message, first_failed = self._retry_queue.popleft()
+                    if time.monotonic() - first_failed > RETRY_WINDOW:
+                        continue                                   # too old, give up
+                    try:
+                        fresh = await message.channel.fetch_message(message.id)
+                    except (discord.NotFound, discord.Forbidden):
+                        continue                                   # already deleted / not visible
+                    except discord.HTTPException:
+                        self._retry_queue.append((message, first_failed))
+                        continue
+                    if not await self._enabled(fresh.guild.id, "content_scanner"):
+                        continue
+                    result = await scanner.scan_message(fresh)
+                    if result.get("failed"):
+                        self._retry_queue.append((message, first_failed))
+                        break                                      # AI still struggling; wait a round
+                    await self._apply_result(fresh, result)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                _print(f"🛡️ retry loop error (ignored): {exc!r}")
 
     async def _enforce_deletion(self, message: discord.Message, reason) -> bool:
         guild, author, channel = message.guild, message.author, message.channel
