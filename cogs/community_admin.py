@@ -21,6 +21,7 @@ NOTICE_DELETE_AFTER = 30          # seconds; only applies to same-channel notice
 RETRY_INTERVAL = 15               # seconds between retry rounds
 RETRY_WINDOW = 600                # give up on a message after this many seconds
 RETRY_PER_ROUND = 4               # messages re-scanned per round (protects API quota)
+RETRY_MAX_ATTEMPTS = 8            # stop retrying one message after this many failed re-scans
 RETRY_QUEUE_MAX = 200
 DEFAULT_REASON = "It appeared to break this community's PG-13+ guidelines."
 SETTINGS_TTL = 30                 # seconds of per-guild settings caching
@@ -48,7 +49,7 @@ class CommunityAdmin(commands.Cog):
         self.recent_joins = defaultdict(deque)
         self._settings_cache = {}                       # guild_id -> (timestamp, doc)
         self._scan_deleted_ids = deque(maxlen=200)      # avoid double-logging scanner deletions
-        self._retry_queue = deque(maxlen=RETRY_QUEUE_MAX)  # (message, first_failed_monotonic)
+        self._retry_queue = deque(maxlen=RETRY_QUEUE_MAX)  # (message, first_failed_monotonic, attempts)
         self._retry_task = None
 
     # ------------------------------------------------------------------
@@ -299,7 +300,7 @@ class CommunityAdmin(commands.Cog):
             result = await scanner.scan_message(message)
 
             if result.get("failed"):
-                self._retry_queue.append((message, time.monotonic()))
+                self._retry_queue.append((message, time.monotonic(), 0))
                 return False
             return await self._apply_result(message, result)
         except Exception as exc:
@@ -329,7 +330,7 @@ class CommunityAdmin(commands.Cog):
                 if scanner is None or scanner.scanner_paused():
                     continue
                 for _ in range(min(RETRY_PER_ROUND, len(self._retry_queue))):
-                    message, first_failed = self._retry_queue.popleft()
+                    message, first_failed, attempts = self._retry_queue.popleft()
                     if time.monotonic() - first_failed > RETRY_WINDOW:
                         continue                                   # too old, give up
                     try:
@@ -337,13 +338,14 @@ class CommunityAdmin(commands.Cog):
                     except (discord.NotFound, discord.Forbidden):
                         continue                                   # already deleted / not visible
                     except discord.HTTPException:
-                        self._retry_queue.append((message, first_failed))
+                        self._retry_queue.append((message, first_failed, attempts))
                         continue
                     if not await self._enabled(fresh.guild.id, "content_scanner"):
                         continue
                     result = await scanner.scan_message(fresh)
                     if result.get("failed"):
-                        self._retry_queue.append((message, first_failed))
+                        if attempts + 1 < RETRY_MAX_ATTEMPTS:
+                            self._retry_queue.append((message, first_failed, attempts + 1))
                         break                                      # AI still struggling; wait a round
                     await self._apply_result(fresh, result)
             except asyncio.CancelledError:
