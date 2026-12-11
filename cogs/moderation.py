@@ -10,7 +10,7 @@ import socket
 import sys
 import time
 from datetime import timedelta, datetime, timezone
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urlparse, urljoin, parse_qsl, urlencode
 
 import aiohttp
 import discord
@@ -98,6 +98,19 @@ def _env_flag(name: str, default: bool) -> bool:
 
 
 GEMMA_MODELS = _build_gemma_models()
+
+# Optional dedicated scanner key: its own quota, so chat traffic and busy shared models don't affect it.
+# MODERATION_MODEL may be a comma-separated list; default is the same lite model your chat uses.
+MODERATION_API_KEY = os.getenv('MODERATION_API_KEY', '').strip()
+DEFAULT_DEDICATED_MODEL = 'models/gemini-3.5-flash-lite'
+
+
+def _build_dedicated_models() -> tuple:
+    names = [m.strip() for m in os.getenv('MODERATION_MODEL', '').split(',') if m.strip()] or [DEFAULT_DEDICATED_MODEL]
+    return tuple(n if n.startswith('models/') else f'models/{n}' for n in names)
+
+
+DEDICATED_MODELS = _build_dedicated_models() if MODERATION_API_KEY else ()
 # The scanner talks to the Gemini REST API directly (async, no shared SDK lock), through your
 # Cloudflare proxy when GEMINI_API_ENDPOINT is set.
 GEMINI_REST_BASE = os.getenv('GEMINI_API_ENDPOINT', '').strip().rstrip('/') or 'https://generativelanguage.googleapis.com'
@@ -111,7 +124,10 @@ SCAN_FAIL_LIMIT = 3                    # consecutive failures before the scanner
 SCAN_PAUSE_SECONDS = 45                # pause length; unchecked messages go to the retry queue
 MAX_SCAN_URLS = 3
 MAX_SCAN_TEXT = 1500
-MAX_SCAN_IMAGE_BYTES = 4 * 1024 * 1024
+MAX_SCAN_IMAGES = 10                       # Discord allows 10 attachments; all of them get checked
+MAX_SCAN_IMAGE_BYTES = 3 * 1024 * 1024     # per image actually downloaded
+MAX_SCAN_IMAGE_TOTAL_BYTES = 6 * 1024 * 1024   # all images of ONE message together (caps RAM use)
+SCAN_IMAGE_MAX_DIM = 1024                  # images are fetched pre-shrunk (max 1024px, webp) when possible
 SCAN_IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp"}   # GIFs are never scanned
 MIN_SCAN_CHARS = 3
 
@@ -274,14 +290,16 @@ class Moderation(commands.Cog):
         self.bot = bot
         self.log_channels: dict[int, int] = {}
         self.afk: dict[tuple[int, int], dict] = {}
-        self.scan_semaphore = asyncio.Semaphore(3)
+        self.scan_semaphore = asyncio.Semaphore(2)
         self._scan_failures = 0
         self._scan_paused_until = 0.0
         self._scan_pending = 0
         self._model_cooldown = {}   # model name -> monotonic time until which it is skipped
 
     async def cog_load(self):
-        log(f"🛡️ Silent scanner models: {', '.join(GEMMA_MODELS)}")
+        if MODERATION_API_KEY:
+            log(f"🛡️ Scanner dedicated key active. Primary: {', '.join(DEDICATED_MODELS)}")
+        log(f"🛡️ Silent scanner models (shared keys): {', '.join(GEMMA_MODELS)}")
         if self.bot.db is None:
             return
         try:
@@ -361,7 +379,7 @@ class Moderation(commands.Cog):
             if is_gif_attachment(att):
                 continue
             ctype = (att.content_type or "").split(";")[0].lower()
-            if SCAN_IMAGES and ctype in SCAN_IMAGE_TYPES and att.size <= MAX_SCAN_IMAGE_BYTES:
+            if SCAN_IMAGES and ctype in SCAN_IMAGE_TYPES and len(images) < MAX_SCAN_IMAGES:
                 images.append(att)
             else:
                 others.append(att)
@@ -393,6 +411,73 @@ class Moderation(commands.Cog):
     def scanner_paused(self) -> bool:
         return time.monotonic() < self._scan_paused_until
 
+    @staticmethod
+    def _resized_url(att: discord.Attachment):
+        """Discord's media proxy can return a shrunken webp copy: far less RAM, bandwidth and AI tokens."""
+        try:
+            parsed = urlparse(att.proxy_url or "")
+            if not parsed.scheme:
+                return None
+            query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+            query.update({"format": "webp", "width": str(SCAN_IMAGE_MAX_DIM), "height": str(SCAN_IMAGE_MAX_DIM)})
+            return parsed._replace(query=urlencode(query)).geturl()
+        except Exception:
+            return None
+
+    @staticmethod
+    async def _read_capped(resp, limit: int):
+        """Read a response body but give up (None) once it exceeds `limit` bytes."""
+        buf = bytearray()
+        async for chunk in resp.content.iter_chunked(65536):
+            buf.extend(chunk)
+            if len(buf) > limit:
+                return None
+        return bytes(buf)
+
+    async def _fetch_image(self, att: discord.Attachment):
+        """Returns (bytes, mime) or (None, None). Tries the shrunken copy first, then the original."""
+        attempts = []
+        resized = self._resized_url(att)
+        if resized:
+            attempts.append((resized, True))
+        if att.size <= MAX_SCAN_IMAGE_BYTES:
+            attempts.append((att.url, False))
+        for url, is_resized in attempts:
+            try:
+                timeout = aiohttp.ClientTimeout(total=15)
+                async with self.bot.session.get(url, timeout=timeout) as resp:
+                    if resp.status != 200:
+                        continue
+                    data = await self._read_capped(resp, MAX_SCAN_IMAGE_BYTES)
+                if not data:
+                    continue
+                mime = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if mime not in SCAN_IMAGE_TYPES:
+                    mime = "image/webp" if is_resized else (att.content_type or "").split(";")[0].lower()
+                if mime in SCAN_IMAGE_TYPES:
+                    return data, mime
+            except Exception as e:
+                log(f"Scanner image download failed ({'resized' if is_resized else 'original'}): {e!r}")
+        return None, None
+
+    async def _download_images(self, atts):
+        """Sequentially download + base64 the images of ONE message within a total byte budget.
+        Returns (loaded, skipped_names, had_failure). Raw bytes are dropped right after encoding."""
+        loaded, skipped, failed, total = [], [], False, 0
+        for att in atts:
+            data, mime = await self._fetch_image(att)
+            if data is None:
+                skipped.append(att.filename)
+                failed = True
+                continue
+            if total + len(data) > MAX_SCAN_IMAGE_TOTAL_BYTES:
+                skipped.append(att.filename)            # budget reached: noted in the prompt
+                continue
+            total += len(data)
+            loaded.append({"mime_type": mime, "b64": base64.b64encode(data).decode(), "name": att.filename})
+            del data
+        return loaded, skipped, failed
+
     async def _build_scan_payload(self, message: discord.Message):
         """Return None when there is nothing worth scanning (e.g. GIF-only messages)."""
         text, urls, images, others = self._scan_parts(message)
@@ -403,17 +488,11 @@ class Moderation(commands.Cog):
         if urls and SCAN_FETCH_PREVIEWS:
             previews = await asyncio.gather(*(self._fetch_link_preview(u) for u in urls))
 
-        image = None
+        loaded, skipped, image_failed = [], [], False
         if images and self.bot.session:
-            try:
-                async with self.bot.session.get(images[0].url) as resp:
-                    if resp.status == 200:
-                        image = {
-                            'mime_type': (images[0].content_type or "image/png").split(';')[0],
-                            'data': await resp.read(),
-                        }
-            except Exception as e:
-                log(f"Scanner image download failed: {e}")
+            loaded, skipped, image_failed = await self._download_images(images)
+        elif images:
+            skipped, image_failed = [a.filename for a in images], True
 
         is_nsfw = bool(getattr(message.channel, "is_nsfw", lambda: False)())
         lines = [
@@ -429,22 +508,25 @@ class Moderation(commands.Cog):
                 preview = previews[i] if i < len(previews) else "not fetched"
                 lines.append(f"- {u}\n  Preview: {preview}")
         if images:
-            lines.append(f"Image attached: {images[0].filename}"
-                         + ("" if image else " (could not be loaded; judge by name/text only)"))
+            lines.append(f"Images attached: {len(images)}. Provided to you below: {len(loaded)}"
+                         + (f" ({', '.join(i['name'] for i in loaded)})" if loaded else "") + ".")
+            if skipped:
+                lines.append("Images NOT provided (too large or unavailable): " + ", ".join(skipped[:10])
+                             + ". Judge only what you can see.")
         if others:
             lines.append("Other attachments (not inspected): "
-                         + ", ".join(f"{a.filename} [{a.content_type or 'unknown'}]" for a in others[:5]))
+                         + ", ".join(f"{a.filename} [{a.content_type or 'unknown'}]" for a in others[:10]))
         lines += ["=== END MESSAGE ===", "",
                   'Respond with ONLY: {"action": "ALLOW" or "DELETE", "reason": "..."}']
 
-        return {"prompt": "\n".join(lines), "image": image, "has_links": bool(urls)}
+        return {"prompt": "\n".join(lines), "images": loaded, "has_links": bool(urls),
+                "had_images": bool(images), "image_failed": image_failed}
 
-    async def _gemma_request(self, key: str, model_name: str, prompt: str, image=None) -> str:
+    async def _gemma_request(self, key: str, model_name: str, prompt: str, images=None) -> str:
         """One async REST call. Returns the text ('' if empty/blocked); raises on HTTP/network errors."""
         parts = [{"text": prompt}]
-        if image:
-            parts.append({"inline_data": {"mime_type": image["mime_type"],
-                                          "data": base64.b64encode(image["data"]).decode()}})
+        for img in images or []:
+            parts.append({"inline_data": {"mime_type": img["mime_type"], "data": img["b64"]}})
         body = {
             "contents": [{"role": "user", "parts": parts}],
             "generationConfig": {"temperature": 0.0, "maxOutputTokens": 512},
@@ -466,42 +548,60 @@ class Moderation(commands.Cog):
                 out.append(part["text"])
         return "".join(out).strip()
 
-    async def _call_gemma(self, prompt: str, image=None):
-        """Try the models in order; returns raw text or None. Image attempt first, then text-only.
-        A model that is overloaded (503), timing out or retired (404) goes on a short cooldown, so the
-        next scans skip straight to a model that is answering (e.g. the Gemini fallback)."""
-        keys = self.bot.API_KEYS.copy()
-        random.shuffle(keys)
-        for attempt_image in ([image, None] if image else [None]):
+    def _scan_plan(self):
+        """Ordered list of (source, model, keys): the dedicated key's model(s) first, then the shared keys."""
+        plan = []
+        if MODERATION_API_KEY:
+            for model_name in DEDICATED_MODELS:
+                plan.append(("dedicated", model_name, [MODERATION_API_KEY]))
+        shared = self.bot.API_KEYS.copy()
+        random.shuffle(shared)
+        for model_name in GEMMA_MODELS:
+            plan.append(("shared", model_name, shared))
+        return plan
+
+    async def _call_gemma(self, prompt: str, images=None):
+        """Walk the plan until a model answers. Returns (raw_text_or_None, images_were_included).
+        Overloaded / timing-out / retired models are put on a short cooldown so later scans skip them."""
+        plan = self._scan_plan()
+        for attempt_images in ([images, None] if images else [None]):
             now = time.monotonic()
-            candidates = [m for m in GEMMA_MODELS if self._model_cooldown.get(m, 0.0) <= now]
+            candidates = [p for p in plan if self._model_cooldown.get(f"{p[0]}:{p[1]}", 0.0) <= now]
             if not candidates:
-                candidates = list(GEMMA_MODELS)   # everything is cooling down: probe again anyway
-            for model_name in candidates:
+                candidates = plan                    # everything is cooling down: probe again anyway
+            for source, model_name, keys in candidates:
+                cd_key = f"{source}:{model_name}"
                 for key in keys:
                     try:
-                        raw = await self._gemma_request(key, model_name, prompt, attempt_image)
+                        raw = await self._gemma_request(key, model_name, prompt, attempt_images)
                         if raw:
-                            return raw
+                            return raw, bool(attempt_images)
                     except Exception as e:
                         err = str(e) or type(e).__name__
-                        log(f"🛡️ Scanner error ({model_name}): {err[:200]}")
+                        log(f"🛡️ Scanner error ({source}:{model_name}): {err[:200]}")
                         low = err.lower()
                         if "http 404" in low or "not found" in low:
-                            self._model_cooldown[model_name] = time.monotonic() + 3600   # wrong/retired name
+                            self._model_cooldown[cd_key] = time.monotonic() + 3600   # wrong/retired name
                             break
+                        if "http 400" in low and "location" not in low:
+                            break      # the request itself was rejected (e.g. model can't take images): next model
+                        if "http 429" in low:
+                            if len(keys) == 1:                                       # this key's quota is used up
+                                self._model_cooldown[cd_key] = time.monotonic() + 600
+                                log(f"🛡️ {cd_key} hit its quota — skipping it for 10 min.")
+                                break
+                            continue                                                 # try the next shared key
                         if ("http 503" in low or "http 500" in low or "unavailable" in low
                                 or "timeout" in low or "timed out" in low):
-                            # Model-wide problem: other keys won't help, move on to the next model.
-                            self._model_cooldown[model_name] = time.monotonic() + MODEL_COOLDOWN_SECONDS
-                            log(f"🛡️ {model_name} is busy — skipping it for {MODEL_COOLDOWN_SECONDS}s.")
+                            self._model_cooldown[cd_key] = time.monotonic() + MODEL_COOLDOWN_SECONDS
+                            log(f"🛡️ {cd_key} is busy — skipping it for {MODEL_COOLDOWN_SECONDS}s.")
                             break
-        return None
+        return None, False
 
     async def scan_message(self, message: discord.Message) -> dict:
         """Classify a message. NEVER raises.
-        Result keys: action, reason, scanned (a model gave a valid answer), has_links,
-        failed (there WAS something to check but the AI couldn't — the caller should retry later)."""
+        Result keys: action, reason, scanned (a model fully checked it), has_links,
+        failed (something couldn't be checked — the caller should retry later)."""
         result = {"action": "ALLOW", "reason": "", "scanned": False, "has_links": False, "failed": False}
 
         # 1) Local rules first: instant, and they still work when the AI is down.
@@ -517,14 +617,16 @@ class Moderation(commands.Cog):
 
         self._scan_pending += 1
         try:
-            payload = await self._build_scan_payload(message)
-            if payload is None:
-                return result
-            result["has_links"] = payload["has_links"]
-            result["failed"] = True            # stays True until a valid answer arrives
+            # Image downloads happen inside the semaphore, so only a couple of messages hold images in RAM at once.
             async with self.scan_semaphore:
-                raw = await asyncio.wait_for(
-                    self._call_gemma(payload["prompt"], payload["image"]), timeout=SCAN_TIMEOUT)
+                payload = await self._build_scan_payload(message)
+                if payload is None:
+                    return result
+                result["has_links"] = payload["has_links"]
+                result["failed"] = True            # stays True until a complete, valid answer arrives
+                raw, used_images = await asyncio.wait_for(
+                    self._call_gemma(payload["prompt"], payload["images"]), timeout=SCAN_TIMEOUT)
+                payload["images"] = None           # release image data
             if raw is None:
                 log("🛡️ Scanner: no model answered — will retry this message shortly.")
                 self._note_scan_failure()
@@ -533,9 +635,14 @@ class Moderation(commands.Cog):
             parsed = parse_moderation_response(raw)
             if not parsed["ok"]:
                 log("🛡️ Scanner: malformed model output — will retry this message shortly.")
+                return result
+            incomplete = payload["image_failed"] or (payload["had_images"] and not used_images)
+            if parsed["action"] == "DELETE":
+                result.update(action="DELETE", reason=parsed["reason"], scanned=True, failed=False)
+            elif incomplete:
+                log("🛡️ Scanner: some images couldn't be inspected — will retry this message shortly.")
             else:
-                result["failed"] = False
-            result.update(action=parsed["action"], reason=parsed["reason"], scanned=parsed["ok"])
+                result.update(action="ALLOW", reason="", scanned=True, failed=False)
         except asyncio.TimeoutError:
             log("🛡️ Scanner timed out — will retry this message shortly.")
             self._note_scan_failure()
