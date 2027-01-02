@@ -861,13 +861,27 @@ class Moderation(commands.Cog):
         except (discord.HTTPException, discord.InvalidData, AttributeError):
             return None, "I couldn't open that message. Check that the link is from this server."
 
+    def _remember_copy(self, destination, sent, replied, reason):
+        """Store the sent message as the bot's own. The reason never reaches Discord or the database."""
+        memory = getattr(self.bot, "memory", None)
+        if memory is None:
+            return
+        key = str(destination.id)
+        if replied and replied.id not in memory.index:
+            memory.add(key, replied.id, replied.author.display_name,
+                       self.bot.message_text(replied), in_window=False)
+        memory.add_copy(key, sent.id, self.bot.user.display_name, self.bot.message_text(sent),
+                        replied.id if replied else None, reason)
+
     @app_commands.command(name="copy", description="Send, reply or clone a message as the bot (Admin)")
     @app_commands.guild_only()
     @app_commands.describe(message_input="Text to send, or a message link/ID to clone",
                            reply_to="Message link or ID to reply to with your text",
-                           target_channel="Where to send or clone (ignored for replies)")
+                           target_channel="Where to send or clone (ignored for replies)",
+                           reason="Private note for the bot's memory. Never posted.")
     async def copy(self, interaction: discord.Interaction, message_input: str,
-                   reply_to: str = None, target_channel: discord.TextChannel = None):
+                   reply_to: str = None, target_channel: discord.TextChannel = None,
+                   reason: app_commands.Range[str, 1, 500] = None):
         if await require(self.bot, interaction, Tier.ADMIN) is None:
             return
         await interaction.response.defer(ephemeral=True)
@@ -891,6 +905,8 @@ class Moderation(commands.Cog):
             destination = replied.channel
 
         text = original.content if original else message_input
+        if len(text) > 2000:
+            return await refuse("That text is over Discord's 2000 character limit.")
         files, used, skipped = [], 0, 0
         try:
             for att in (original.attachments if original else []):
@@ -905,6 +921,7 @@ class Moderation(commands.Cog):
             sent = await send(text or None, files=files, allowed_mentions=safe)
         except discord.HTTPException as e:
             return await self._fail(interaction, e)
+        self._remember_copy(destination, sent, replied, reason)
         await audit(self.bot, interaction.guild.id, "bot_copy_used",
                     {"channel_id": destination.id, "text": trim(text, 300)}, interaction.user.id)
         note = f" Skipped {skipped} attachment(s) over the limit." if skipped else ""
