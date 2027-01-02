@@ -166,6 +166,7 @@ class ChannelMemory:
 
 class ChatMixin:
     """Put this BEFORE commands.Bot in the class bases."""
+    split_message = staticmethod(split_message)    # used by cogs
     BUSY_TEXT = "The AI service is unavailable. Please try again shortly."
     REGION_TEXT = BUSY_TEXT
     BLOCKED_TEXT = "I can't answer that one."
@@ -522,8 +523,6 @@ class EternityBot(ChatMixin, commands.Bot):
             extensions.append('cogs.utilities')
         for extension in extensions:
             await self._load(extension)
-        self.tree.remove_command("copy")        # replaced by cogs.eternity_copy_memory
-        await self._load('cogs.eternity_copy_memory')
 
     async def _load(self, extension):
         try:
